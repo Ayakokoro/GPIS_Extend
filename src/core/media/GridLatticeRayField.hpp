@@ -259,6 +259,7 @@ public:
       _q(model.mean.worldToIndex*origin+model.mean.translation),
       _v(model.mean.worldToIndex*direction),_direction(direction),realization(model.kernel,seed) {}
 
+    auto parameterSample(double t) const { return sample(t,1); }
     double constantWidth(double t) const {
         const auto cell=_cells.cellIndices(t);
         std::size_t first=0;

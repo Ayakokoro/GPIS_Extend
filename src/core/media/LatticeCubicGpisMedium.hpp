@@ -36,6 +36,10 @@ public:
     void fromJson(JsonPtr, const Scene &) override;
     rapidjson::Value toJson(Allocator &) const override;
     void prepareForRender() override;
+    // Read the same parameter fields as the CPU flight, including baked grid
+    // parameters and one-sided derivatives. Used by offline ray diagnostics.
+    struct ParameterSample { double sigma, ell; Vec3d sigmaGradient, ellGradient; };
+    ParameterSample parametersAt(Vec3d position, Vec3d direction) const;
     // Geometric first contact in either orientation, including outward crossings.
     std::optional<float> firstHitDistance(PathSampleGenerator &, const Ray &, MediumState *) const;
     bool sampleDistance(PathSampleGenerator &, const Ray &, MediumState &, MediumSample &) const override;

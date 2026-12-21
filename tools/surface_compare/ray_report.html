@@ -1,0 +1,148 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>GPIS 沿线采样验证 · 首碰和法线</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f3f5f7;color:#142c42;font:15px/1.7 "Segoe UI","Microsoft YaHei",sans-serif}
+main{max-width:1360px;padding:25px 3% 70px;margin:auto}header,nav,.row,.switches{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px}
+a{color:#106358;text-decoration:none;font-weight:600}a:hover{text-decoration:underline}
+header{padding:0 0 15px;border-bottom:1px solid #c2d2da;letter-spacing:.04em}header b{font:600 13px Consolas;color:#49637c}
+h1{font-size:34px;letter-spacing:.015em;line-height:1.35;margin:24px 0 8px}h2{font-size:20px;margin:0}h3{font-size:16px;margin:0 0 5px}p{margin:6px 0 12px}
+small,.muted{color:#526c80;font-size:13px}button,select{border-radius:6px;border:1px solid #b5c7d4;background:white;padding:8px 12px;color:inherit;font:inherit;font-size:14px;cursor:pointer;max-width:100%}
+button:hover,tr[data-key]:hover{background:#e2f4f4}button.on{color:white;border-color:#136460;background:#136460}
+section{margin-top:18px;background:#fff;border:1px solid #dce5eb;border-radius:12px;padding:20px 24px}nav{margin-top:17px;gap:8px;justify-content:flex-start}
+.tiles{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-top:18px}.tiles div{background:#e5edf2;padding:12px 17px;border-radius:8px}.tiles b{display:block;font-size:23px;font-variant-numeric:tabular-nums}
+table{border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums;text-align:right;font-size:13px;white-space:nowrap}
+td,th{padding:7px 9px;border-bottom:1px solid #e5ecf1}th{font-weight:600;color:#47637a}th:first-child,td:first-child{text-align:left}
+tr[data-key]{cursor:pointer}tr.active{background:#e8f6f1;box-shadow:inset 3px 0 #14796d}tr.repeat{color:#607588;background:#f7f9fa}
+.scroll{overflow:auto;margin:12px 0}label{font-size:13px;color:#526c80}label select{margin-left:7px}.charts{display:grid;grid-template-columns:1fr 1fr;gap:18px;margin-top:8px}
+figure{margin:0;padding:13px 12px 2px;border-radius:8px;background:#f8fafc;min-width:0}svg{width:100%;display:block}
+figcaption{font-size:14px;font-weight:bold}#legend{display:flex;gap:14px;flex-wrap:wrap;font-size:13px;margin:14px 0 5px}
+#legend b:before{content:"";width:16px;display:inline-block;vertical-align:middle;margin-right:6px;border-top:3px solid currentColor}
+#maps{display:flex;flex-wrap:wrap;gap:14px;margin:14px 0}#maps div{font-size:12px;color:#466178;text-align:center;flex:1;min-width:126px}
+canvas{max-width:157px;width:100%;display:block;margin:auto}summary{cursor:pointer;font-weight:600}details p{font-size:14px;color:#395263}#check{border-left:3px solid #d59952;padding:6px 16px;background:#fffbf3;font-size:14px}
+#extra{font-size:14px;overflow-wrap:anywhere}.legend{color:#206c62}input{vertical-align:middle}
+@media(max-width:760px){.charts{grid-template-columns:1fr}.tiles{grid-template-columns:1fr 1fr}h1{font-size:25px}section{padding:14px}td,th{padding:6px 8px}.tiles b{font-size:19px}}
+</style></head>
+<body><main>
+<header><b>TUNGSTEN　/　GPIS　·　1D VALIDATION</b><a href="convergence/index.html">01　受控协方差实验 ↗</a></header>
+<h1>02　真实路径上的首次碰撞</h1>
+<p class="muted">从 CPU 路径追踪器抽取射线，固定起点、方向、边界和已有观测，独立重放随机场。每条射线先单独比较分布，再汇总误差。</p>
+<nav id="tabs"></nav>
+<div class="tiles" id="cards"></div>
+<section>
+<div class="row"><h2>跨射线误差</h2><div class="switches">
+<select id="group" aria-label="汇总范围"></select><select id="target"><option value="own">对照各自连续核</option><option value="single">统一对照单层连续核</option></select>
+<select id="aggregation"><option value="">射线等权均值</option><option value="_weighted">按候选总体加权</option><option value="_p90">射线 P90</option></select></div></div>
+<p class="muted" id="explain"></p>
+<div class="scroll"><table><thead><tr><th>方法 / 重复参考</th><th>连续目标</th><th>首碰 KS</th><th>|ΔP|</th><th>W₁ / L</th><th>余弦 KS</th><th>法线 SW₁</th><th>联合 SW₁</th><th>法线射线数</th><th>拒绝</th><th>失败</th></tr></thead><tbody id="totals"></tbody></table></div>
+<p class="muted">点击方法行查看单条射线。灰色行使用另一批等样本数的稠密参考，可观察有限样本波动。各指标越小越接近所选目标。拒绝与失败列为样本总数。</p>
+<div class="row" id="links"></div>
+</section>
+<section>
+<div class="row"><h2>逐射线检查</h2><div class="switches"><select id="ray"></select><select id="method"></select></div></div>
+<p id="extra"></p>
+<div class="row"><label><input type="checkbox" id="zoom" checked> 聚焦有首碰的距离范围</label><label><input type="checkbox" id="survival"> 显示透射率 T(t)</label>
+<button id="worst">定位首碰 KS 最大的射线</button></div>
+<div id="legend"></div>
+<div class="charts"><figure><figcaption id="depthtitle"></figcaption><div id="depth"></div></figure><figure><figcaption>入射法线的方向余弦 CDF</figcaption><div id="cos"></div></figure></div>
+<div id="maps"></div>
+<p class="muted">沿 −ω 观察入射半球。法线正交投影到与射线垂直的单位圆盘，中心为正入射，边缘为掠射。显示 24 × 24 直方图的概率质量，使用同一平方根色阶。样本少于 32 时隐藏该图。</p>
+<div class="scroll"><table><thead><tr><th>方法</th><th>连续目标</th><th>P(首碰)</th><th>首碰 KS</th><th>W₁ / L</th><th>有效法线</th><th>余弦 KS</th><th>沿线导数 KS</th><th>梯度模长 KS</th><th>法线 SW₁</th><th>联合 SW₁</th></tr></thead><tbody id="scores"></tbody></table></div>
+<p id="check"></p>
+</section>
+<section><h2>参考与适用范围</h2><p id="validation"></p><details open><summary>首碰与法线如何计数</summary>
+<p>首碰取原生求交器的首个候选，几何交点被散射阶段拒绝时，仍保留有效距离。未命中记作 +∞，因此有限区间上 CDF 末端可低于 1。零距离回退、无效区间等失败单独计数，排除在估计分母之外。首碰 KS 是经验 CDF 的最大绝对差。|ΔP| 是首碰概率绝对差。W₁ / L 把未命中截在远端后除以段长，等于沿整段透射率绝对差的平均值。</p>
+<p>只有具备有限梯度且 ω·∇F &lt; 0 的事件参与法线统计。双方各需至少 32 个。单位法线 n = ∇F / ‖∇F‖，余弦为 −ω·n。法线与距离联合分布分别在三维 n、四维 ((t−near)/L, n) 上做 32 个固定方向的切片 Wasserstein-1。图表只抽取最多 257 个 CDF 阶梯点，数值用全部样本计算。</p></details>
+<details><summary>连续目标、起点条件和对照组</summary><p>稠密参考独立积分一维高斯卷积，用同一组高斯系数在整段计算场值和相关导数，沿用当前求交器的横向随机梯度补采样。单层使用沿线变宽高斯。双层使用独立尺度层，权重按方差归一化。2.5 倍以基础核为锚点，二进制以最短平台为锚点。起点已有观测时条件化 F(0)=0 和 F′(0)，保留向外离开的根之后的回碰。参考检查使用同一条随机路径的细网格和隔点网格。</p>
+<p>三种 Lattice 在重放阶段均关闭几何裁剪和自适应跳过。Sparse 1D 与 Bounded 1D 保留各自的离散步进、起点规则、求根和横向梯度实现，均使用 10 个脉冲的设置。Bounded 使用匹配混合模式，并关闭 SVO 和下界跳过。跨方法差异包含这些实现因素。固定射线比较只覆盖一维采样和其梯度补全，不验证共享三维随机场。</p></details>
+</section></main><script>
+const data=/*DATA*/;
+const $=id=>document.getElementById(id),fmt=(n,k=4)=>n==null?'—':n.toFixed(k),pct=n=>n==null?'—':(n*100).toFixed(2)+'%',esc=s=>String(s).replace(/[&<>"']/g,c=>'&#'+c.charCodeAt(0)+';');
+const role={primary:'相机',secondary:'次级',shadow:'阴影'},kernel={single:'单层',mix25:'双层 2.5×',dyadic:'双层 2×'};
+const colors=['#101f40','#db5e25','#288078','#8f73c0'];
+let scene,methods,active;
+function label(m){
+ if(m.startsWith('ref_'))return '稠密 · '+kernel[m.slice(4)];
+ if(m.startsWith('repeat_'))return '独立重复 · '+kernel[m.slice(7)];
+ if(kernel[m])return 'Lattice · '+kernel[m];
+ return (m.startsWith('sparse')?'Sparse 1D':'Bounded 1D')+' · '+(scene.spec.step/(m.endsWith('_fine')?4:1));
+}
+function own(m){const k=m.replace('repeat_','');return kernel[k]?k:(scene.spec.models.includes('mix25')?'mix25':'single')}
+function target(m){return $('target').value==='own'?own(m):'single'}
+function match(r){return r.target===target(r.method)}
+function display(i){
+ scene=data[i];const s=scene.spec;methods=s.methods;
+ const groups={all:'全部射线',free:'无起点条件',conditioned:'有起点条件',primary:'相机射线',secondary:'次级射线',shadow:'阴影射线'};
+ $('group').innerHTML=Object.keys(scene.groups).map(k=>'<option value="'+k+'">'+groups[k]+' · '+scene.groups[k][0].rays+'</option>').join('');
+ $('tabs').innerHTML=data.map((v,j)=>'<button class="'+(j===i?'on':'')+'" onclick="display('+j+')">'+esc(v.name==='chess'?'Chess-set':v.name[0].toUpperCase()+v.name.slice(1))+'</button>').join('');
+ $('cards').innerHTML=[[s.paths,'抽取的相机路径'],[scene.rays.length+' / '+s.population,'选中 / 可重放射线段'],[s.samples.toLocaleString(),'每种方法每条射线的样本'],[s.spacing,'Lattice 格距比例']].map(x=>'<div><b>'+x[0]+'</b><small>'+x[1]+'</small></div>').join('');
+ $('method').innerHTML=methods.map(m=>'<option value="'+m+'">'+label(m)+'</option>').join('');
+ $('method').value=methods.includes(active)?active:methods.includes('mix25')?'mix25':'single';
+ $('ray').innerHTML=scene.rays.map((x,j)=>'<option value="'+j+'">'+x.ray.name+' · '+role[x.ray.kind]+' · '+esc(x.ray.medium)+(x.ray.conditioned?' · 条件化':'')+'</option>').join('');
+ $('links').innerHTML=[['rays.json','射线与条件'],['strata.csv','分组统计'],['metrics.csv','逐射线数据'],['summary.csv','汇总指标'],['checks.json','参考收敛检查']].map(x=>'<a href="'+encodeURIComponent(scene.name)+'/'+x[0]+'">'+x[1]+' ↗</a>').join('');
+ $('validation').textContent='检查过 '+s.verified+' 条路径，记录前后路径结果与下一次随机数都相同。排除 '+(s.excluded.continued_noise||0)+' 条依赖此前随机场的续段、'+(s.excluded.invalid_range||0)+' 条区间无效的射线和 '+(s.excluded.unsupported_birth||0)+' 条不支持的起点。按介质、射线角色和条件化分层抽样。全部参考中步长减半的最大 CDF 变化为 '+pct(scene.worst.max_empirical_cdf_change)+'（'+scene.worst.ray+'，'+kernel[scene.worst.model]+'）。参考穿越与插值梯度的符号不一致共 '+scene.wrong+' / '+scene.finehits+' 次。';
+ $('ray').value=scene.rays.map(x=>x.plots['ref_single'].nn).indexOf(Math.max(...scene.rays.map(x=>x.plots['ref_single'].nn)));update();
+}
+function update(){
+ active=$('method').value;
+ const mode=$('aggregation').value;
+ $('explain').textContent=scene.spec.models.length===1?'该场景使用单层连续核。':$('target').value==='own'?'分别检验对目标核的数值近似。双层 2.5×、Sparse 和 Bounded 共用相应的连续混合核参考。':'所有方法与相同的连续单层 GP 对比。双层的独立重复行给出仅改变目标核和有限抽样产生的差异。';
+ $('totals').innerHTML=scene.groups[$('group').value].filter(match).map(a=>{
+ const repeat=a.method.startsWith('repeat_');
+ return '<tr class="'+(repeat?'repeat':a.method===active?'active':'')+'" '+(repeat?'':'data-key="'+a.method+'"')+'><td>'+label(a.method)+'</td><td>'+kernel[a.target]+'</td>'+['ks','abs_hit_delta','w1','cos_ks','normal_sw','joint_sw'].map(k=>'<td>'+(k==='abs_hit_delta'?pct(a[k+mode]):fmt(a[k+mode]))+'</td>').join('')+'<td>'+a.cos_ks_count+'/'+a.rays+'</td><td>'+a.rejected+'</td><td>'+a.failed+'</td></tr>'}).join('');
+ document.querySelectorAll('tr[data-key]').forEach(t=>t.onclick=()=>{$('method').value=t.dataset.key;update()});draw();
+}
+function plot(keys,x,attr,lo,hi,flip){
+ const y=a=>213-(flip?1-a:a)*190, pos=a=>47+460*(a-lo)/(hi-lo);
+ let text='<svg viewBox="0 0 530 253" xmlns="http://www.w3.org/2000/svg"><g fill="#4a677d" font-size="12">';
+ for(let i=0;i<=4;i++){
+   const a=lo+(hi-lo)*i/4,yy=213-i/4*190,xx=pos(a);
+   text+='<path stroke="#dfe7eb" d="M47 '+yy+' H507 M'+xx+' 23 V213"/><text x="38" y="'+(yy+4)+'" text-anchor="end">'+fmt(i/4,2)+'</text><text text-anchor="middle" x="'+xx+'" y="235">'+fmt(a,hi-lo<.05?4:3)+'</text>';
+ }
+ let count=0;
+ for(let j=keys.length-1;j>=0;j--){
+   const p=x.plots[keys[j]],curve=p[attr];
+   if(attr==='cos'&&p.nn<32)continue;
+   if(attr==='dist'&&p.phit==null)continue;
+   const end=attr==='cos'?1:p.phit;
+   const d='M47 '+y(0)+' '+curve.map(([a,b])=>'H'+pos(Math.min(hi,Math.max(lo,a)))+'V'+y(b)).join(' ')+'H507V'+y(end);
+   text+='<path stroke="'+colors[j]+'" stroke-width="'+(j===1?2.6:1.8)+'" fill="none" stroke-dasharray="'+(['6 3','none','3 3','10 3'][j])+'" d="'+d+'"/>';count++;
+ }
+ if(!count)text+='<text x="268" y="112" text-anchor="middle">没有足够的有效样本</text>';
+ return text+'</g></svg>';
+}
+function draw(){
+ const x=scene.rays[+$('ray').value],r=x.ray,t=target(active);
+ const keys=['ref_'+t,active,'repeat_'+t];
+ if(t!==own(active))keys.push('ref_'+own(active));
+ else if(t!=='single')keys.push('ref_single');
+ $('extra').textContent=r.name+'　'+role[r.kind]+' · '+r.medium+'　像素 ('+r.pixel.join(', ')+')　路径样本 '+r.sample+'　段长 '+fmt(r.length-r.near,5)+(r.conditioned?'　F(0) = 0，F′(0) = '+fmt(r.start_derivative):'　无起点条件');
+ $('legend').innerHTML=keys.map((k,i)=>'<b style="color:'+colors[i]+'">'+label(k)+' · P = '+pct(x.plots[k].phit)+'</b>').join('');
+ let lo=r.near,hi=r.length;
+ const all=keys.flatMap(k=>x.plots[k].dist.map(z=>z[0]));
+ if($('zoom').checked && all.length){
+   const a=Math.min(...all),b=Math.max(...all),margin=Math.max((hi-lo)*.001,(b-a)*.04);
+   lo=Math.max(lo,a-margin);hi=Math.min(hi,b+margin);
+ }
+ const flip=$('survival').checked;
+ $('depthtitle').textContent=(flip?'透射率 T(t)':'首碰距离 CDF')+'　·　横轴为世界距离';
+ $('depth').innerHTML=plot(keys,x,'dist',lo,hi,flip);$('cos').innerHTML=plot(keys,x,'cos',0,1,false);
+ const max=Math.max(1e-6,...keys.flatMap(k=>x.plots[k].nn<32?[]:x.plots[k].hist.map(z=>z/x.plots[k].nn)));
+ $('maps').innerHTML=keys.map((k,i)=>'<div><canvas width="192" height="192" id="map'+i+'"></canvas><b style="color:'+colors[i]+'">'+label(k)+'</b> · '+x.plots[k].nn+' 个法线</div>').join('');
+ keys.forEach((k,i)=>{
+   const c=$('map'+i).getContext('2d'),p=x.plots[k];c.beginPath();c.arc(96,96,94,0,2*Math.PI);c.strokeStyle='#adc2d0';c.stroke();c.clip();
+   if(p.nn<32){c.fillStyle='#607588';c.textAlign='center';c.font='15px sans-serif';c.fillText('样本不足',96,100);return}
+   p.hist.forEach((z,id)=>{let f=Math.sqrt(z/p.nn/max);c.fillStyle='rgb('+[237-220*f,244-147*f,247-112*f].map(Math.round).join(',')+')';c.fillRect(8*(id%24),184-8*Math.floor(id/24),8,8)});
+ });
+ $('scores').innerHTML=x.scores.filter(match).filter(a=>!a.method.startsWith('repeat_')||a.method==='repeat_'+t).map(a=>'<tr class="'+(a.method===active?'active':'')+'"><td>'+label(a.method)+'</td><td>'+kernel[a.target]+'</td><td>'+pct(a.prob)+'</td>'+['ks','w1','normal_n','cos_ks','slope_ks','norm_ks','normal_sw','joint_sw'].map(k=>'<td>'+(k==='normal_n'?a[k]:fmt(a[k]))+'</td>').join('')+'</tr>').join('');
+ const c=x.checks.find(u=>u.model===t);
+ $('check').textContent='当前参考使用 '+c.grid_points.toLocaleString()+' 个求值点，步长为最小活跃基核长度的 '+fmt(c.max_step_in_basis,5)+' 倍。隔点与完整网格的首碰 KS 为 '+fmt(c.max_empirical_cdf_change,5)+'，细网格新增 '+c.fine_only_hits+' 个首碰。'+(c.max_step_in_basis>.1?'该段受网格点数上限限制，需谨慎解释。':'');
+}
+$('worst').onclick=()=>{
+ const z=scene.rays.map(x=>x.scores.find(a=>a.method===active&&match(a)).ks??-1);
+ $('ray').value=z.indexOf(Math.max(...z));draw();
+};
+for(const id of ['aggregation','target','method','group'])$(id).onchange=update;
+for(const id of ['ray','zoom','survival'])$(id).onchange=draw;
+display(0);
+</script></body></html>

@@ -490,6 +490,22 @@ void LatticeCubicGpisMedium::prepareForRender() {
 #endif
 }
 
+LatticeCubicGpisMedium::ParameterSample LatticeCubicGpisMedium::parametersAt(Vec3d p,Vec3d d) const {
+#if OPENVDB_AVAILABLE
+    if (const auto &grid=_acceleration->gridModel) {
+        const auto q=GridLatticeRayField(*grid,eigen(p),eigen(d),0).parameterSample(0.);
+        return {q.p.sigma,q.p.ell,vec(q.sigmaGradient),vec(q.ellGradient)};
+    }
+#endif
+    if (_twoLevel || _varying) {
+        const auto &field=_twoLevel ? _twoLevel->parameters : _varying->parameters;
+        const auto q=field.sample(eigen(p),eigen(d),0.,1);
+        return {q.sigma.value,q.ell.value,q.sigma.gradient,q.ell.gradient};
+    }
+    const auto &se=dynamic_cast<const SquaredExponentialCovariance &>(*_covariance);
+    return {_sigma,se.lengthScale(),Vec3d(0.),Vec3d(0.)};
+}
+
 std::optional<float> LatticeCubicGpisMedium::trace(PathSampleGenerator &sampler, const Ray &ray,
                                    MediumState *state, MediumSample *sample,bool visibilityOnly) const {
 #if OPENVDB_AVAILABLE
@@ -585,6 +601,22 @@ std::optional<float> LatticeCubicGpisMedium::traceField(const Model &model,PathS
             // An inward reflection starts at an observed zero. For U=0,
             // the next marching point is the first distinct occupancy probe.
             if (inwardBirth && *flight.entryProbe==0) flight.entryProbe=_entryStepSize;
+        }
+    }
+    // Snapshot the input, before tracing. In particular a hit must not
+    // shorten the interval used when replaying other independent samples.
+    if (state && state->distanceDiagnostic && state->distanceDiagnostic->collectFlight) {
+        auto &out=state->distanceDiagnostic->flight;
+        out={{"model","lattice_cubic_gpis"},{"medium",name()},
+             {"origin",{origin.x(),origin.y(),origin.z()}},
+             {"direction",{axis.x(),axis.y(),axis.z()}},
+             {"near",ray.nearT()*speed},{"length",ray.farT()*speed},
+             {"continuation",end!=nullptr},{"age",age},{"conditioned",hit!=nullptr},
+             {"full_gradient",_inheritFullGradient}};
+        if (hit) {
+            out["start_value"]=hit->value;
+            out["start_gradient"]={hit->gradient.x(),hit->gradient.y(),hit->gradient.z()};
+            out["start_derivative"]=retainedDirection ? hit->derivative : hit->gradient.dot(axis);
         }
     }
     const double limit=age+double(ray.farT())*speed;
