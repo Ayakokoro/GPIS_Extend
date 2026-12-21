@@ -5,6 +5,7 @@
 #include "thread/ThreadPool.hpp"
 #include "thread/ThreadUtils.hpp"
 #include <array>
+#include <Eigen/LU>
 
 namespace Tungsten {
 #if OPENVDB_AVAILABLE
@@ -593,53 +594,274 @@ GpisSdfCubicRay::GpisSdfCubicRay(const GpisSdfGrid &grid,const Eigen::Vector3d &
     if (!_q.allFinite() || !_v.allFinite()) throw std::invalid_argument("non-finite SDF ray");
 }
 
+void LatticeBandIndex::build(const GpisSdfGrid &grid,double maxSigma,int leaf,
+                              const Amplitude &maxInBox,double bandSigma)
+{
+    if (grid.macrocellSize!=8 || grid.parents.empty() ||
+        (leaf!=1 && leaf!=2 && leaf!=4 && leaf!=8) ||
+        !std::isfinite(maxSigma) || maxSigma<0)
+        throw std::invalid_argument("invalid lattice signed hierarchy");
+    leafSize=leaf;
+    const auto dim=grid.macrocellDimensions;
+    nodes.assign(grid.macrocells.size(),Node{});
+    // In clamped boundary bricks, the physical coordinates sampled by a
+    // ray may extend beyond the brick. Fall back to the global amplitude.
+    const bool local=bool(maxInBox) && grid.worldToIndex.determinant()!=0.;
+    Eigen::Matrix3d inverse=Eigen::Matrix3d::Identity();
+    if (local) inverse=grid.worldToIndex.inverse();
+    const Eigen::Vector3d half=inverse.cwiseAbs()*Eigen::Vector3d::Constant(4.);
+    const double pad=256*std::numeric_limits<double>::epsilon()*std::abs(grid.scale);
+    std::size_t count=0;
+    for (int z=0;z<dim.z();++z) for (int y=0;y<dim.y();++y) for (int x=0;x<dim.x();++x) {
+        const auto i=(std::size_t(z)*dim.y()+y)*dim.x()+x;
+        auto &n=nodes[i];
+        const auto &m=grid.macrocells[i];
+        double sigma=maxSigma;
+        if (local && x && y && z && x+1<dim.x() && y+1<dim.y() && z+1<dim.z()) {
+            Eigen::Vector3d center;
+            for (int a=0;a<3;++a) center[a]=grid.macrocellOrigin[a]+4;
+            center=inverse*(center+8.*Eigen::Vector3d(x,y,z)-grid.translation);
+            const double eps=1.e-11*(1.+center.cwiseAbs().maxCoeff()+half.maxCoeff());
+            if (center.allFinite() && std::isfinite(eps))
+                sigma=std::min(sigma,maxInBox((center-half).array()-eps,(center+half).array()+eps));
+        }
+        // Rounded upwards before using the same test in the two build passes.
+        n.sigma=std::nextafter(float(sigma),std::numeric_limits<float>::infinity());
+        const double band=bandSigma*n.sigma+pad*(m.maximumNodeMagnitude+std::abs(grid.offset));
+        if (m.minimumValue>band) n.index=-8;
+        else if (m.maximumValue<-band) n.index=-9;
+        else if (leaf!=8) {
+            if (count>=std::size_t(std::numeric_limits<int>::max()))
+                throw std::overflow_error("too many active lattice bricks");
+            n.index=int(count++);
+        }
+    }
+    // Collapse homogeneous ancestors in place. A lookup from any child
+    // can then jump directly to the largest known empty cube. The ceil-
+    // divided boundary nodes are valid because the field clamps outside.
+    const int maxDim=std::max({dim.x(),dim.y(),dim.z()});
+    for (int w=2;w/2<maxDim;w*=2) {
+        for (int z=0;z<dim.z();z+=w) for (int y=0;y<dim.y();y+=w) for (int x=0;x<dim.x();x+=w) {
+            auto node=[&](int i,int j,int k)->Node & {
+                return nodes[(std::size_t(k)*dim.y()+j)*dim.x()+i];
+            };
+            const int child=node(x,y,z).index;
+            if (child!=-4*w && child!=-4*w-1) continue;
+            const int x1=std::min(x+w,dim.x()),y1=std::min(y+w,dim.y()),z1=std::min(z+w,dim.z());
+            bool same=true;
+            for (int k=z;k<z1;k+=w/2) for (int j=y;j<y1;j+=w/2) for (int i=x;i<x1;i+=w/2)
+                same&=node(i,j,k).index==child;
+            if (same)
+                for (int k=z;k<z1;++k) for (int j=y;j<y1;++j) for (int i=x;i<x1;++i)
+                    node(i,j,k).index=child-4*w;
+        }
+        if (w>std::numeric_limits<int>::max()/16) break;
+    }
+    bricks.clear();
+    bricks.resize(count);
+    const auto workers=ThreadUtils::pool ? std::max(1u,ThreadUtils::pool->threadCount()) : 1u;
+    ThreadUtils::parallelFor(0,uint32(dim.z()),std::min(workers,uint32(dim.z())),[&](uint32 z) {
+        for (int y=0;y<dim.y();++y) for (int x=0;x<dim.x();++x) {
+            const auto i=(std::size_t(z)*dim.y()+y)*dim.x()+x;
+            const auto &n=nodes[i];
+            if (n.index<0) continue;
+            Brick &b=bricks[n.index];
+            const auto &m=grid.macrocells[i];
+            const double band=bandSigma*n.sigma+pad*(m.maximumNodeMagnitude+std::abs(grid.offset));
+            const Vec3i first=grid.macrocellOrigin+Vec3i(x,y,int(z))*8;
+            const Vec3i last(int(std::floor(grid.data.clampMax[0]))+1,
+                             int(std::floor(grid.data.clampMax[1]))+1,
+                             int(std::floor(grid.data.clampMax[2]))+1);
+            const auto base=first-grid.data.origin;
+            unsigned char flags[9][9][9];
+            for (int k=0;k<=8;++k) for (int j=0;j<=8;++j) for (int a=0;a<=8;++a) {
+                const double value=(grid.at(base.x()+std::min(a,last.x()-first.x()),
+                    base.y()+std::min(j,last.y()-first.y()),base.z()+std::min(k,last.z()-first.z()))
+                    +grid.offset)*grid.scale;
+                flags[k][j][a]=value>band ? 1 : value<-band ? 2 : 0;
+            }
+            for (int k=0;k<8;++k) for (int j=0;j<8;++j) for (int a=0;a<8;++a) {
+                const int code=flags[k][j][a]&flags[k][j][a+1]&flags[k][j+1][a]&flags[k][j+1][a+1]&
+                    flags[k+1][j][a]&flags[k+1][j][a+1]&flags[k+1][j+1][a]&flags[k+1][j+1][a+1];
+                const int octant=(a>>2)+2*(j>>2)+4*(k>>2);
+                const int bit=(a&1)+2*(j&1)+4*(k&1)+4*(a&2)+8*(j&2)+16*(k&2);
+                if (code) b.mask[code-1][octant]|=std::uint64_t(1)<<bit;
+            }
+        }
+    });
+}
+
+GpisSdfCubicRay::Block &GpisSdfCubicRay::block(double begin,int level)
+{
+    auto &b=_blocks[level];
+    if (begin>=b.begin && begin<b.end) return b;
+    const auto &dims=level ? _grid.parentDimensions : _grid.macrocellDimensions;
+    const auto &nodes=level ? _grid.parents : _grid.macrocells;
+    const int width=_grid.macrocellSize*(1<<level);
+    Vec3i index;
+    b.begin=begin;
+    b.end=std::numeric_limits<double>::infinity();
+    for (int a=0;a<3;++a) {
+        const auto span=axisSpan(_q[a],_v[a],begin,_grid.data.clampMin[a],
+                _grid.data.clampMax[a],_grid.macrocellOrigin[a],width,dims[a]);
+        index[a]=span.index;
+        b.end=std::min(b.end,span.next);
+    }
+    b.index=(std::size_t(index.z())*dims.y()+index.y())*dims.x()+index.x();
+    const auto &node=nodes[b.index];
+    const double eps=256*std::numeric_limits<double>::epsilon()*
+        std::abs(_grid.scale)*(node.maximumNodeMagnitude+std::abs(_grid.offset));
+    b.lower=node.minimumValue-eps;
+    b.upper=node.maximumValue+eps;
+    // Include zero for the gradient component beyond each clamp plane.
+    b.decrease[0]=b.decrease[1]=0;
+    for (int a=0;a<3;++a) {
+        const double factor=_grid.scale*_v[a];
+        const double u=factor*node.minimumGradient[a],v=factor*node.maximumGradient[a];
+        b.decrease[0]+=std::max(0.,-std::min(u,v));
+        b.decrease[1]+=std::max(0.,std::max(u,v));
+    }
+    return b;
+}
+
 double GpisSdfCubicRay::skipPositive(double begin,double end,double noiseBound)
 {
+    return skipSigned(begin,end,noiseBound,false);
+}
+
+double GpisSdfCubicRay::skipSigned(double begin,double end,double noiseBound,bool negative)
+{
     if (!_grid.macrocellSize) return begin;
-    for (int level=_grid.parents.empty() ? 0 : 1;level>=0;--level) {
-        auto &block=_blocks[level];
-        if (begin<block.begin || begin>=block.end) {
-            const auto &dims=level ? _grid.parentDimensions : _grid.macrocellDimensions;
-            const auto &nodes=level ? _grid.parents : _grid.macrocells;
-            const int width=_grid.macrocellSize*(1<<level);
-            Vec3i index;
-            block.begin=begin;
-            block.end=std::numeric_limits<double>::infinity();
-            for (int a=0;a<3;++a) {
-                const auto span=axisSpan(_q[a],_v[a],begin,_grid.data.clampMin[a],
-                    _grid.data.clampMax[a],_grid.macrocellOrigin[a],width,dims[a]);
-                index[a]=span.index;
-                block.end=std::min(block.end,span.next);
-            }
-            const auto &node=nodes[(size_t(index.z())*dims.y()+index.y())*dims.x()+index.x()];
-            // The trilinear weights are nonnegative throughout the cell.
-            // Allow for roundoff in expansion to a cubic and shifting the mean.
-            const double pad=256*std::numeric_limits<double>::epsilon()*
-                std::abs(_grid.scale)*(node.maximumNodeMagnitude+std::abs(_grid.offset));
-            block.lower=node.minimumValue-pad;
-        }
-        if (block.lower>noiseBound) return std::min(end,block.end);
+    for (int level=_grid.parents.empty()?0:1;level>=0;--level) {
+        const Block &b=block(begin,level);
+        if ((negative ? -b.upper : b.lower)>noiseBound) return std::min(end,b.end);
     }
     return begin;
 }
 
-double GpisSdfCubicRay::polynomial(double begin,double limit,std::array<double,4> &c) const
+void GpisSdfCubicRay::locate(double begin) const
 {
-    double end=limit;
-    Vec3i cell;
-    Eigen::Vector3d f,step;
+    if (begin>=_cellBegin && begin<_cellEnd) return;
+    _cellBegin=-std::numeric_limits<double>::infinity();
+    _cellEnd=std::numeric_limits<double>::infinity();
+    _haveCorners=false;
     for (int a=0;a<3;++a) {
         const double low=_grid.data.clampMin[a],high=_grid.data.clampMax[a];
         const int first=int(std::floor(low)),count=int(std::floor(high))-first+1;
         const auto span=axisSpan(_q[a],_v[a],begin,low,high,first,1,count);
-        end=std::min(end,span.next);
-        const int base=first+span.index;
-        cell[a]=base-_grid.data.origin[a];
-        f[a]=std::clamp(std::clamp(_q[a]+begin*_v[a],low,high)-base,0.0,1.0);
-        step[a]=span.active ? _v[a] : 0.0;
+        _cellBegin=std::max(_cellBegin,span.previous);
+        _cellEnd=std::min(_cellEnd,span.next);
+        _cell[a]=first+span.index;
+        _step[a]=span.active ? _v[a] : 0.;
     }
+}
+
+double GpisSdfCubicRay::endOfCube(double begin,int width) const
+{
+    double end=std::numeric_limits<double>::infinity();
+    for (int a=0;a<3;++a) {
+        const int first=_grid.macrocellOrigin[a];
+        const double lo=_grid.data.clampMin[a],hi=_grid.data.clampMax[a];
+        const int count=(int(std::floor(hi))-first)/width+1;
+        end=std::min(end,axisSpan(_q[a],_v[a],begin,lo,hi,first,width,count).next);
+    }
+    return end;
+}
+
+double GpisSdfCubicRay::skipBand(double begin,double end,const LatticeBandIndex &index,bool negative)
+{
+    const Block &b=block(begin,0);
+    const auto &n=index.nodes[b.index];
+    if (n.index<0) {
+        if (n.index==-1 || (-n.index&1)!=int(negative)) return begin;
+        const int width=(-n.index)&~1;
+        return std::min(end,width==8 ? b.end : endOfCube(begin,width));
+    }
+    locate(begin);
+    const int x=_cell[0]-_grid.macrocellOrigin[0];
+    const int y=_cell[1]-_grid.macrocellOrigin[1];
+    const int z=_cell[2]-_grid.macrocellOrigin[2];
+    const int octant=((x&4)>>2)+((y&4)>>1)+(z&4);
+    const auto mask=index.bricks[n.index].mask[negative][octant];
+    if (!mask) return begin;
+    if (~mask==0) return std::min(end,endOfCube(begin,4));
+    if (index.leafSize>2) return begin;
+    const int start=4*(x&2)+8*(y&2)+16*(z&2);
+    const unsigned byte=unsigned(mask>>start)&255u;
+    if (byte==255u) return std::min(end,endOfCube(begin,2));
+    if (index.leafSize==1 && (byte&(1u<<((x&1)+2*(y&1)+4*(z&1)))))
+        return std::min(end,_cellEnd);
+    return begin;
+}
+
+// Land on an existing DDA boundary. Clipping an existing piece at an
+// arbitrary point would perturb its coefficients and the next root bracket.
+double GpisSdfCubicRay::lastFace(double target) const
+{
+    double t=-std::numeric_limits<double>::infinity();
+    for (int a=0;a<3;++a) {
+        const double lo=_grid.data.clampMin[a],hi=_grid.data.clampMax[a];
+        const int first=int(std::floor(lo));
+        t=std::max(t,axisSpan(_q[a],_v[a],target,lo,hi,first,1,int(std::floor(hi))-first+1).previous);
+    }
+    return t;
+}
+
+double GpisSdfCubicRay::skipAdaptive(double begin,double limit,bool negative,double mean,double field,
+                                   double realizedSlope,double pieceEnd,double statisticalSlope,
+                                   const SlopeFactors *factors)
+{
+    if (!_grid.macrocellSize || !(limit>begin)) return begin;
+    const double oriented=negative ? -field : field;
+    if (!(oriented>0.)) return begin;
+    const double face=cellEnd(begin);
+    if (face>=limit) return begin;
+    double best=begin;
+    for (int level=_grid.parents.empty()?0:1;level>=0;--level) {
+        const auto &b=block(begin,level);
+        const double end=std::min(b.end,limit);
+        if (end<=face || end<=best) continue;
+        const double safe=oriented-1.e-10*(std::abs(field)+std::abs(mean)+
+                                    std::abs(b.lower)+std::abs(b.upper));
+        if (!(safe>0.)) continue;
+        const double drop=std::max(0.,negative ? b.upper-mean : mean-b.lower);
+        // Invert min(L_m*d,drop) + L_noise*d < |F(begin)|.
+        const auto reach=[&](double rate,double stop) {
+            if (!(rate>=0) || !std::isfinite(rate) || stop<=best) return;
+            const double first=safe/std::max(1.e-300,rate+b.decrease[negative]);
+            const double second=(safe-drop)/std::max(1.e-300,rate);
+            best=std::max(best,std::min(stop,begin+.999999*std::max(first,second)));
+        };
+        reach(realizedSlope,std::min(end,pieceEnd));
+        const double scale=factors ? (*factors)[level][b.index] : 1.;
+        reach(statisticalSlope*scale,end);
+        if (best>=end) break;
+    }
+    if (!(best>face)) return begin;
+    if (best>=limit) return limit;
+    const double target=lastFace(best);
+    return target>begin && target<=best ? target : begin;
+}
+
+double GpisSdfCubicRay::polynomial(double begin,double limit,std::array<double,4> &c) const
+{
+    locate(begin);
+    const double end=std::min(limit,_cellEnd);
     if (!(end>begin) || !std::isfinite(end)) throw std::invalid_argument("invalid SDF cubic interval");
-    step*=end-begin;
+    Eigen::Vector3d f,step=_step*(end-begin);
+    for (int a=0;a<3;++a) {
+        const double low=_grid.data.clampMin[a], high=_grid.data.clampMax[a];
+        f[a]=std::clamp(std::clamp(_q[a]+begin*_v[a],low,high)-_cell[a],0.,1.);
+    }
+    if (!_haveCorners) {
+        const int i=_cell[0]-_grid.data.origin[0];
+        for (int z=0;z<2;++z) for (int y=0;y<2;++y) {
+            const int j=_cell[1]-_grid.data.origin[1]+y,k=_cell[2]-_grid.data.origin[2]+z;
+            _left[z][y]=_grid.at(i,j,k);
+            _dx[z][y]=_grid.at(i+1,j,k)-_left[z][y];
+        }
+        _haveCorners=true;
+    }
 
     // Interpolate in x (linear), then y (quadratic), then z (cubic).
     // Taking node differences first preserves constant regions exactly.
@@ -647,8 +869,7 @@ double GpisSdfCubicRay::polynomial(double begin,double limit,std::array<double,4
     for (int z=0;z<2;++z) {
         double row[2][2];
         for (int y=0;y<2;++y) {
-            const double left=_grid.at(cell.x(),cell.y()+y,cell.z()+z);
-            const double dx=_grid.at(cell.x()+1,cell.y()+y,cell.z()+z)-left;
+            const double left=_left[z][y],dx=_dx[z][y];
             row[y][0]=left+f.x()*dx;
             row[y][1]=step.x()*dx;
         }

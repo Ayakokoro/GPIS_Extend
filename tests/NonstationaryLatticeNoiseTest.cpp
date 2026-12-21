@@ -1,4 +1,5 @@
 #include "math/NonstationaryLatticeGaussianNoise.hpp"
+#include "math/TwoLevelLatticeGaussianNoise.hpp"
 #include <iostream>
 #include <map>
 #include <stdexcept>
@@ -45,6 +46,145 @@ void checkWeights(const Kernel &kernel) {
         check(std::abs(de-(up[j]-down[j])/(2*h))<4e-9, "knot width partial derivative");
     });
     check(tapers>=2, "taper test did not exercise both sides");
+}
+
+// Reference the uncached scalar generator directly. A ring hit, a reversed
+// walk and a jump across disjoint supports must all return this same sample.
+float referencePrior(std::uint32_t seed,std::int64_t j) {
+    auto mix=[](std::uint64_t x) {
+        x=(x^(x>>30))*0xbf58476d1ce4e5b9ULL;
+        x=(x^(x>>27))*0x94d049bb133111ebULL;
+        return x^(x>>31);
+    };
+    const auto hash=mix(std::uint64_t(j)+mix(std::uint64_t(seed)+0x9e3779b97f4a7c15ULL));
+    constexpr float unit=1.f/4294967296.f;
+    const float u=(float(std::uint32_t(hash))+1)*unit;
+    const float a=float(hash>>32)*(6.28318530718f*unit);
+    return std::sqrt(-2*std::log(u))*std::cos(a);
+}
+
+void checkRollingWindow() {
+    const Kernel direct(.03125,1.25,.9,.5,.3);
+    Kernel cached=direct;
+    // Width .25 needs 95 taps and width 1.25 needs 479. The first fits in
+    // the enlarged inline ring and the second exercises growth and wrap.
+    cached.cachePlateaus(.25,1.25);
+    constexpr unsigned seed=8371;
+    RayNoise ray(cached,seed);
+    check(ray.correctionNorm()==0.,"unconditioned coefficient norm");
+    int visits=0;
+    for (double cell : {0.,1.,-2.,127.,128.,381.5,572.,-211.,-212.,7152.75,2.,0.}) {
+        const double t=cell*direct.spacing;
+        for (double ell : {.25,.03125,1.25,.625,.25}) {
+            const Params p{.42,ell,.07,-.02};
+            std::array<double,2> expected{};
+            direct.forEachKnot(t,p,[&](std::int64_t j,double b,double d,double,double) {
+                const double z=referencePrior(seed,j);
+                check(ray.coefficient(j)==z,"prior changed under cache eviction");
+                expected[0]+=z*b;
+                expected[1]+=z*d;
+                ++visits;
+            });
+            check(ray.knot(t,p)==expected,"cached value or world slope differs from direct convolution");
+            const auto c=ray.segment(t,t+direct.spacing,p,p);
+            check(c[0]==expected[0] && c[1]==direct.spacing*expected[1],"cached Hermite jet scaling");
+        }
+    }
+    check(visits>5000,"wide-stencil coverage");
+
+    for (double ell : {.25,1.25,.03125}) {
+        const Params p{.32,ell,0.,.01};
+        ray.condition(p,.07,.185);
+        double norm2=0;
+        for (int j=-256;j<=256;++j) {
+            const double d=ray.coefficient(j)-referencePrior(seed,j);
+            norm2+=d*d;
+        }
+        check(norm2>0 && std::abs(ray.correctionNorm()-std::sqrt(norm2))<1e-12,
+              "actual coefficient correction norm");
+        const auto branch=ray;
+        const auto first=branch.knot(0,p);
+        check(std::abs(first[0]-.07)<1e-12 && std::abs(first[1]-.185)<1e-11,
+              "wide conditioned birth jet");
+        const auto later=ray.segment(.125,.25,p,p);
+        ray.condition(p,-.44,std::nullopt);
+        check(branch.segment(.125,.25,p,p)==later,"a new condition changed a copied continuation");
+    }
+
+    const LatticeGaussianKernel fixed(.3f,.4f,.03125f,3.f);
+    LatticeGaussianRay a(fixed,seed),b(fixed,seed);
+    check(a.correctionNorm()==0 && a.correctionEnd()==0,"stationary unconditioned correction");
+    a.condition(.01f,.2f);
+    const int end=int(std::ceil(a.correctionEnd()/fixed.spacing));
+    check(a.correctionNorm()>0 && end>0 && a.segment(end)==b.segment(end),
+          "stationary correction has finite support");
+}
+
+template<class Noise, class K>
+void checkZeroBirth(const K &kernel) {
+    constexpr unsigned seed=149;
+    const Params plateau{0.,.077,0.,.02}, visible{.06,.077,.01,.02};
+    const double h=.0078125;
+    Noise prior(kernel,seed),ray(kernel,seed);
+    const auto sample=[&](const Noise &r) { return r.segment(0.,h,visible,visible); };
+    const auto untouched=sample(prior);
+    ray.condition(visible,.03,.1);
+    ray.condition(plateau,0.,0.);
+    check(sample(ray)==untouched && ray.absoluteBound()==prior.absoluteBound(),
+          "rank-zero birth must restore the prior");
+    check(ray.segment(0.,h,plateau,plateau)==std::array<double,4>{},
+          "zero-amplitude plateau must be deterministic");
+
+    // At the zero end of an amplitude ramp the only stochastic row is
+    // F' = sigma' Z. Check both ray orientations against a unit-field
+    // observation with the very same seed.
+    for (double rate : {.03125,-.03125}) {
+        const Params crease{0.,.077,rate,.02}, unit{1.,.077,0.,.02};
+        constexpr double target=.375;
+        Noise expected(kernel,seed);
+        expected.condition(unit,target,std::nullopt);
+        ray.condition(crease,0.,rate*target);
+        const auto piece=ray.segment(0.,h,crease,visible);
+        check(piece[0]==0. && std::abs(piece[1]/h-rate*target)<1e-7,
+              "rank-one derivative observation at zero amplitude");
+        check(sample(ray)==sample(expected) && std::isfinite(ray.absoluteBound()),
+              "zero-amplitude derivative must project only the unit-field value");
+        ray.condition(crease,0.,std::nullopt);
+        check(sample(ray)==untouched,"deterministic value alone cannot constrain a ramp slope");
+    }
+    bool rejected=false;
+    try { ray.condition({-1.e-20,.077,0.,0.},0.,0.); }
+    catch (const std::runtime_error &) { rejected=true; }
+    check(rejected,"negative amplitude must not be interpreted as zero");
+}
+
+void checkZeroAmplitude(const Kernel &kernel) {
+    checkZeroBirth<RayNoise>(kernel);
+    const TwoLevelLatticeKernel two(.05,.032,.1,.08,.04,.05);
+    checkZeroBirth<TwoLevelLatticeRay>(two);
+    const Params crease{0.,.077,.03125,-.02};
+    RayNoise ray(kernel,149);
+    check(ray.originStddev(crease)==0.,"ramp endpoint variance");
+    int taps=0;
+    kernel.forEachKnot(0.,crease,[&](std::int64_t,double b,double d,double ds,double de) {
+        check(b==0. && de==0. && d==crease.sigmaSlope*ds,"zero-amplitude kernel partials");
+        if (ds>0.) ++taps;
+    });
+    check(taps>0,"nonzero amplitude derivative on a ramp plane");
+    ray.condition(crease,0.,.012);
+    check(ray.correctionNorm()>0.,"ramp observation changed no coefficients");
+    ray.condition({0.,.077,0.,0.},0.,0.);
+    check(ray.correctionNorm()==0.,"plateau must clear a previous observation");
+    TwoLevelLatticeRay mixed(two,149);
+    mixed.condition(crease,0.,.012);
+    double ds,de,sd;
+    mixed.transverse(0.,crease,ds,de,sd);
+    check(sd==0. && de==0. && std::abs(ds*crease.sigmaSlope-.012)<1e-7,
+          "transverse amplitude response at zero variance");
+    const Kernel zero(.032,.1,0.,0.,.05);
+    const TwoLevelLatticeKernel zeroTwo(.05,.032,.1,0.,0.,.05);
+    check(RayNoise(zero,149).absoluteBound()==0. && TwoLevelLatticeRay(zeroTwo,149).absoluteBound()==0.,
+          "identically zero noise needs zero bounds");
 }
 
 void checkRays(const Kernel &kernel) {
@@ -113,6 +253,8 @@ int main() try {
     const Kernel kernel(.032,.1,.08,.04,.05,.5,3);
     checkWeights(kernel);
     checkRays(kernel);
+    checkRollingWindow();
+    checkZeroAmplitude(kernel);
     std::cout<<"nonstationary lattice noise checks passed\n";
     return 0;
 } catch (const std::exception &e) {

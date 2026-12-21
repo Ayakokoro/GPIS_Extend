@@ -27,7 +27,9 @@ inline void addRestricted(Cubic &c, const Cubic &p, double offset, double scale)
 
 // Find the first positive-to-negative transition in [0,1). At a shared
 // endpoint defer the decision until the sign on the right is available.
-inline bool first(const Cubic &c, bool &positiveOnLeft, double &root) {
+// Visibility-only rays can stop at the first certified monotone bracket.
+// In that case root is unused and is not a refined distance.
+inline bool first(const Cubic &c, bool &positiveOnLeft, double &root, bool visibilityOnly=false) {
     const double end=value(c,1);
     const double b1=c[0]+c[1]/3, b2=c[0]+(2*c[1]+c[2])/3;
     if (std::min({c[0],b1,b2,end})>0) { positiveOnLeft=true; return false; }
@@ -61,7 +63,7 @@ inline bool first(const Cubic &c, bool &positiveOnLeft, double &root) {
         double hi=knots[i];
         const double right=value(c,hi);
         if (right<0 && (left>0 || (left==0 && positiveOnLeft))) {
-            if (left==0) { root=lo; return true; }
+            if (left==0 || visibilityOnly) { root=lo; return true; }
             // Monotone bracket, ordinary precision. Newton is fast for simple
             // roots; a midpoint step also handles a small/zero derivative.
             double x=lo+(hi-lo)*(left/(left-right));

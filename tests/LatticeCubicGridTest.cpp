@@ -1,6 +1,7 @@
 #include "media/GpisSdfCubicRay.hpp"
 #include "media/GpisSdfGrid.hpp"
 #include <iostream>
+#include <limits>
 
 #if OPENVDB_AVAILABLE
 using namespace Tungsten;
@@ -25,6 +26,7 @@ static void checkRay(const GpisSdfGrid &grid,const V &q,const V &v)
         std::array<double,4> c;
         const double end=ray.polynomial(t,limit,c);
         require(end==expected && end>t,"ray must clip at the first forward face or clamp");
+        require(std::min(limit,ray.cellEnd(t))==end,"cached cell end does not match polynomial interval");
         for (int i=0;i<=12;++i) {
             const double u=i/12.0;
             const double actual=c[0]+u*(c[1]+u*(c[2]+u*c[3]));
@@ -44,6 +46,107 @@ static void checkRay(const GpisSdfGrid &grid,const V &q,const V &v)
                 for (int i=0;i<=128;++i)
                     require(grid.evaluateValue(o+(t+(end-t)*i/128)*w)>bound,
                         "hierarchy skipped a candidate surface");
+        }
+    }
+}
+
+static void checkBand(GpisSdfGrid &grid)
+{
+    constexpr double sigma=0.5,threshold=3*sigma;
+    // Beside the isolated opposite-sign node, add a node exactly at 3 sigma.
+    grid.offset=0.25;
+    grid.data.values[(8*20+9)*22+18]=-3.25f;
+    const Eigen::Matrix3d inverse=grid.worldToIndex.inverse();
+    const V start(-25,5,7),forward(1,0,0);
+    LatticeBandIndex band;
+    for (bool negative:{false,true}) {
+        grid.scale=negative ? 0.5 : -0.5;
+        grid.initializeMagnitudeBounds();
+        grid.buildMacrocells(8,true);
+        for (int leaf:{1,2,4,8}) {
+            band.build(grid,sigma,leaf);
+            const V w=inverse*forward;
+            GpisSdfCubicRay along(grid,inverse*(start-grid.translation),w);
+            require(along.skipBand(0,40,band,negative)>0,"band failed to skip exterior");
+            require(along.skipBand(22.125,40,band,negative)==22.125,"band missed hidden sign change");
+            require(along.skipBand(29.25,40,band,negative)==29.25,"band skipped a 3 sigma boundary");
+            // The node at local (11,9,8) invalidates progressively smaller
+            // ancestors. The neighbouring cubes below are clear at 4, 2, 1.
+            require((along.skipBand(24.25,40,band,negative)>24.25)==(leaf<=4),"4-cell leaf mask");
+            require((along.skipBand(20.25,40,band,negative)>20.25)==(leaf<=2),"2-cell leaf mask");
+            GpisSdfCubicRay adjacent(grid,inverse*(V(-2.75,5,8.25)-grid.translation),w);
+            require((adjacent.skipBand(0,40,band,negative)>0)==(leaf==1),"1-cell leaf mask");
+
+            const auto check=[&](const V &q,const V &v) {
+                const V o=inverse*(q-grid.translation),d=inverse*v;
+                GpisSdfCubicRay ray(grid,o,d);
+                // Seek forwards and backwards through clamps, tied faces and
+                // the steep slope discontinuities around both isolated nodes.
+                for (double t:{0.,14.,2.,20.25,21.,22.,22.125,23.,24.25,29.,30.,39.,10.,0.}) {
+                    for (bool up:{false,true}) {
+                        GpisSdfCubicRay fresh(grid,o,d);
+                        const double jump=ray.skipBand(t,40,band,up);
+                        require(jump==fresh.skipBand(t,40,band,up),"stale signed band after seek");
+                        const double bound=ray.skipSigned(t,40,threshold,up);
+                        if (!up) require(bound==ray.skipPositive(t,40,threshold),"positive skip changed");
+                        for (double end:{jump,bound}) {
+                            require(end>=t && end<=40,"signed skip outside query interval");
+                            if (end>t) for (int i=0;i<=128;++i) {
+                                const double mean=grid.evaluateValue(o+(t+(end-t)*i/128)*d);
+                                require((up ? -mean : mean)>threshold,"signed skip entered 3 sigma band");
+                            }
+                        }
+                    }
+                    std::array<double,4> c;
+                    ray.polynomial(t,40,c);
+                    require(std::abs(c[0]-grid.evaluateValue(o+t*d))<1.e-10,"stale corners after jump");
+                }
+            };
+            check(start,forward);
+            check(V(15,5,7),-forward);
+            check(V(-12,-5,-3),V(1,1,1));
+            check(V(5.75,12.75,15.75),V(-0.75,-0.25,-0.5));
+        }
+    }
+}
+
+static void checkAdaptive(GpisSdfGrid &grid)
+{
+    // A sloping mean with a derivative discontinuity at x=6. The worst
+    // allowed noise decrease is attained by a linear function of ray length.
+    for (int z=0;z<18;++z) for (int y=0;y<20;++y) for (int x=0;x<22;++x)
+        grid.data.values[(z*20+y)*22+x]=float(12-0.5*x+0.01*y-0.25*std::max(0,x-6));
+    grid.offset=0.25;
+    const V o=grid.worldToIndex.inverse()*(V(-12.25,5,7)-grid.translation);
+    constexpr double t=0.05,limit=16,pieceEnd=11;
+    const double inf=std::numeric_limits<double>::infinity();
+    for (bool up:{false,true}) {
+        const double side=up ? -1. : 1.;
+        grid.scale=side*0.5;
+        grid.initializeMagnitudeBounds();
+        grid.buildMacrocells(8,true);
+        for (const V &w:{V(1,0,0),V(0.8,0.6,0)}) {
+            GpisSdfCubicRay ray(grid,o,w);
+            std::vector<double> faces;
+            grid.appendRayBreakpoints(o,w,t,limit,faces);
+            const double mean=grid.evaluateValue(o+t*w),field=mean-side*2.5;
+            require(ray.skipAdaptive(t,limit,up,mean,-field,0,pieceEnd,inf)==t,"wrong side skipped");
+            require(ray.skipAdaptive(t,limit,up,mean,field,0,t+0.01,inf)==t,"escaped noise piece");
+            double previous=pieceEnd;
+            for (double slope:{0.,0.25,1.,4.,100.}) {
+                const double end=ray.skipAdaptive(t,limit,up,mean,field,slope,pieceEnd,inf);
+                require(end>=t && end<=previous,"more noise slope increased adaptive skip distance");
+                if (slope==0) require(end>ray.cellEnd(t),"adaptive skip never crossed a cell");
+                if (end>t) require(std::find(faces.begin(),faces.end(),end)!=faces.end(),
+                        "adaptive skip did not land on a face");
+                for (int i=0;i<=128;++i) {
+                    const double s=t+(end-t)*i/128;
+                    const double f=grid.evaluateValue(o+s*w)+(field-mean)-side*slope*(s-t);
+                    require(side*f>0,"adaptive skip crossed the realized field");
+                }
+                previous=end;
+            }
+            require(previous==t,"steep noise must disable this skip");
         }
     }
 }
@@ -78,7 +181,9 @@ int main()
         require((ray.skipPositive(0,40,0)>0)==(size!=0),"hierarchy should skip strictly positive exterior");
         require(ray.skipPositive(23,40,0)==23,"hierarchy missed an interior negative node");
     }
-    std::cout<<"SDF ray cubics, clamp/face traversal, random seeks and hierarchy bounds passed\n";
+    checkBand(grid);
+    checkAdaptive(grid);
+    std::cout<<"SDF ray cubics, clamp/face traversal, signed band and adaptive skips passed\n";
 #endif
     return 0;
 }

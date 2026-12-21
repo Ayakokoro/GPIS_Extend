@@ -30,22 +30,36 @@ class LatticeNonstationaryParameters {
         double startValue=1, endValue=1;
         int axis=-1;
 
-        void prepare(const Field *field, double scale, const ParameterBounds &b) {
+        void prepare(const Field *field, double scale, const ParameterBounds &b, bool amplitude=false) {
             source=field;
             multiplier=scale;
             bounds={b.minimum*scale,b.maximum*scale,b.gradientNorm*scale};
-            if (!(bounds.minimum>0 && bounds.maximum>=bounds.minimum && bounds.gradientNorm>=0) ||
+            rapidjson::Document doc;
+            const auto j=field ? field->toJson(doc.GetAllocator()) : rapidjson::Value{};
+            const bool ramp=j.IsObject() && j.HasMember("noise");
+            if (amplitude && ramp) {
+                // rampBounds rounds the lower endpoint outwards, even for
+                // ChessSet's exact zero. Check the actual inputs before any
+                // clamping, including negatives lost in the log(1+x) ramp.
+                if (!j.HasMember("min") || !j.HasMember("max") ||
+                    !(j["min"].GetDouble()>=0 && j["max"].GetDouble()>=0))
+                    throw std::invalid_argument("lattice_cubic_gpis needs nonnegative amplitude endpoints");
+                bounds.minimum=std::max(bounds.minimum,0.);
+                if (j["min"].GetDouble()==0 && j["max"].GetDouble()==0) bounds.maximum=0.;
+            } else if (amplitude && !(b.minimum>=0)) {
+                throw std::invalid_argument("lattice_cubic_gpis needs nonnegative amplitude");
+            }
+            if (!(scale>0 && (amplitude ? bounds.minimum>=0 : bounds.minimum>0) &&
+                  bounds.maximum>=bounds.minimum && bounds.gradientNorm>=0) ||
                 !std::isfinite(bounds.maximum) || !std::isfinite(bounds.gradientNorm))
-                throw std::invalid_argument("lattice_cubic_gpis needs finite positive covariance parameters");
+                throw std::invalid_argument("lattice_cubic_gpis needs finite nonnegative amplitude and positive width");
             if (!field || !b.gradientNorm) {
                 constant=scale*(field ? fieldJet(*field, Vec3d(0.0)).value : 1.);
                 return;
             }
             // The supported varying procedural fields expose their clamp
             // planes via their scene descriptors. Read this once at load time.
-            rapidjson::Document doc;
-            const auto j=field->toJson(doc.GetAllocator());
-            if (!j.HasMember("noise") || !j.HasMember("start") || !j.HasMember("end"))
+            if (!ramp || !j.HasMember("start") || !j.HasMember("end"))
                 throw std::invalid_argument("lattice_cubic_gpis needs covariance fields with known derivative breaks");
             const std::string n=j["noise"].GetString();
             if (n=="left_right") axis=0;
@@ -56,9 +70,9 @@ class LatticeNonstationaryParameters {
             end=j["end"].GetDouble();
             Vec3d p(0.);
             p[axis]=start;
-            startValue=fieldJet(*field,p).value;
+            startValue=amplitude && j["min"].GetDouble()==0 ? 0. : fieldJet(*field,p).value;
             p[axis]=end;
-            endValue=fieldJet(*field,p).value;
+            endValue=amplitude && j["max"].GetDouble()==0 ? 0. : fieldJet(*field,p).value;
             p[axis]=0.5*start+0.5*end;
             const auto interior=fieldJet(*field,p);
             logSlope=interior.gradient[axis]/(1.+interior.value);
@@ -107,7 +121,7 @@ public:
         return {_amplitude.sample(origin,dir,t,side),_width.sample(origin,dir,t,side)};
     }
 
-    double minEll, maxEll, maxSigma, maxSigmaGradient, maxEllGradient;
+    double minEll, maxEll, minSigma, maxSigma, maxSigmaGradient, maxEllGradient;
     double baseEll() const { return _width.multiplier; }
     explicit LatticeNonstationaryParameters(const ProceduralNonstationaryCovariance &covariance) {
         const auto *base=dynamic_cast<const SquaredExponentialCovariance *>(covariance.stationaryCovariance().get());
@@ -118,8 +132,8 @@ public:
         ParameterBounds a{1,1,0};
         const auto &amp=covariance.amplitudeField();
         if (amp && !amp->parameterBounds(a))
-            throw std::invalid_argument("lattice_cubic_gpis var needs a known positive bound and gradient");
-        _amplitude.prepare(amp.get(),baseSigma,a);
+            throw std::invalid_argument("lattice_cubic_gpis var needs a known nonnegative bound and gradient");
+        _amplitude.prepare(amp.get(),baseSigma,a,true);
         VectorParameterBounds scales;
         scales.fill({1,1,0});
         const auto &ls=covariance.lengthScaleField();
@@ -135,6 +149,7 @@ public:
         _width.prepare(ls.get(),base->lengthScale(),scales[0]);
         minEll=_width.bounds.minimum;
         maxEll=_width.bounds.maximum;
+        minSigma=_amplitude.bounds.minimum;
         maxSigma=_amplitude.bounds.maximum;
         maxSigmaGradient=_amplitude.bounds.gradientNorm;
         maxEllGradient=_width.bounds.gradientNorm;
@@ -142,6 +157,19 @@ public:
 
     LatticeNoiseParameters at(const V &origin, const V &direction, double t, int side) const {
         return sample(origin,direction,t,side).along(direction);
+    }
+
+    std::array<double,2> plateaus() const {
+        if (_width.axis<0) return {_width.constant,_width.constant};
+        return {_width.startValue*_width.multiplier,_width.endValue*_width.multiplier};
+    }
+    // Supported amplitude fields are either constant or monotone along
+    // exactly one world axis. Sampling both extremes covers either ramp order.
+    double sigmaInBox(const V &lo,const V &hi) const {
+        if (_amplitude.axis<0) return maxSigma;
+        const double a=_amplitude.sample(lo,V::Zero(),0.,1).value;
+        const double b=_amplitude.sample(hi,V::Zero(),0.,1).value;
+        return std::min(maxSigma,std::max(a,b)*(1.+1.e-7)+1.e-12*maxSigma);
     }
 
     struct WidthPlane { int axis; double coordinate, ell; };
@@ -167,14 +195,14 @@ public:
 
     // On a plateau, the whole Hermite piece (including its endpoint jets)
     // uses constant parameters. A tangent line also has zero axial slope.
-    bool constantAlongRay(const V &origin,const V &direction,double t) const {
+    bool constantAlongRay(const V &origin,const V &direction,double t,bool widthOnly=false) const {
         const auto varying=[&](const auto &field) {
             if (field.axis<0 || direction[field.axis]==0) return false;
             const double a=(field.start-origin[field.axis])/direction[field.axis];
             const double b=(field.end-origin[field.axis])/direction[field.axis];
             return t>=std::min(a,b) && t<std::max(a,b);
         };
-        return !varying(_amplitude) && !varying(_width);
+        return (widthOnly || !varying(_amplitude)) && !varying(_width);
     }
 
     std::array<double,4> cuts(const V &origin, const V &direction) const {

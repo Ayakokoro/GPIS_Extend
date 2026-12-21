@@ -1,4 +1,5 @@
 #include "math/LatticeGaussianNoise.hpp"
+#include "math/LatticeIntervalPredictor.hpp"
 #include <cstdlib>
 #include <iostream>
 #include <limits>
@@ -17,6 +18,147 @@ double eval(const std::array<double,4> &p, double u) {
 }
 double derivative(const std::array<double,4> &p, double u) {
     return p[1]+u*(2*p[2]+3*u*p[3]);
+}
+
+void testIntervalPredictor() {
+    using Row=std::array<double,4>;
+    using Jet=std::array<double,2>;
+    LatticeIntervalPredictor predictor;
+    const Row safe{100,0,0,0};
+    const Jet zero{};
+    require(!predictor.enabled() && !predictor.empty(4,safe,zero,zero,1,1),
+            "uninitialized prediction must revert to fine traversal");
+    auto checkControls=[&]() {
+        require(predictor.enabled(),"expected a resolved stencil");
+        for (int n : {2,4}) {
+            require(predictor.empty(n,safe,zero,zero,1,1) &&
+                    predictor.empty(n,{-100,0,0,0},zero,zero,-1,1),
+                    "empty spans on both sides of the surface");
+            require(!predictor.empty(n,safe,zero,zero,-1,1) &&
+                    !predictor.empty(n,safe,{0,-350},zero,1,1) &&
+                    !predictor.empty(n,safe,zero,{0,350},1,1),
+                    "endpoint values and both inward control handles are required");
+            require(!predictor.empty(n,{242.5,-1000,1000,0},zero,zero,1,1),
+                    "hidden crossing at the midpoint");
+        }
+        require(!predictor.empty(4,{55,-500,1000,0},zero,zero,1,1) &&
+                !predictor.empty(4,{555,-1500,1000,0},zero,zero,1,1),
+                "hidden crossing at either quarter point");
+        require(!predictor.empty(3,safe,zero,zero,1,1) &&
+                !predictor.empty(2,safe,zero,zero,1,0),"unsupported predictor inputs");
+    };
+
+    // Compare every accepted two-step test with all eight controls of the
+    // actual fine cubics. The four-step test has only a statistical margin.
+    auto checkPairs=[&](auto segment, double sigma) {
+        int accepted=0, declined=0;
+        for (int i=0; i<512; ++i) {
+            const Row p=segment(i), q=segment(i+1);
+            const Jet left{p[0],p[1]}, right{eval(q,1),derivative(q,1)};
+            for (double side : {-1.,1.}) {
+                const Row mean{side*sigma*(i%7),-.4*sigma,.2*sigma,.3*sigma};
+                if (!predictor.empty(2,mean,left,right,side,sigma)) {
+                    ++declined;
+                    continue;
+                }
+                ++accepted;
+                for (int j=0; j<2; ++j) {
+                    const Row &noise=j ? q : p;
+                    for (double u : {0.,1.}) {
+                        const double t=(j+u)*.5;
+                        const double value=eval(mean,t)+eval(noise,u);
+                        const double slope=.5*derivative(mean,t)+derivative(noise,u);
+                        require(side*value>0 && side*(value+(1-2*u)*slope/3)>0,
+                                "accepted two-step span contains a control on the wrong side");
+                    }
+                }
+            }
+        }
+        require(accepted>0 && declined>0,"two-step regression should exercise both branches");
+    };
+    const LatticeGaussianKernel base(.37f,.3f,.5f,2.5f);
+    predictor.prepare(base);
+    checkControls();
+    LatticeGaussianRay ray(base,197);
+    checkPairs([&](int i) { return ray.segment(i); },.37f);
+
+    const NonstationaryLatticeGaussianKernel varying(.3,.7,1.,0.,0.,.5,2.7);
+    predictor.prepare(varying,.7);
+    checkControls();
+    NonstationaryLatticeGaussianRay plate(varying,309);
+    const LatticeNoiseParameters jet{.023,.7,0.,0.};
+    checkPairs([&](int i) {
+        return plate.segment(i*varying.spacing,(i+1)*varying.spacing,jet,jet);
+    },jet.sigma);
+    predictor.prepare(varying,0.);
+    require(!predictor.enabled(),"invalid plateau should disable previous predictors");
+    predictor.prepare(LatticeGaussianKernel(0.f,1.f));
+    require(!predictor.enabled(),"zero amplitude needs no predictor");
+}
+
+void testAmplitudePrediction() {
+    using Row=std::array<double,4>;
+    using Jet=std::array<double,2>;
+    const double ell=.7;
+    const NonstationaryLatticeGaussianKernel kernel(.3,ell,1.,8.,0.,.5,2.7);
+    LatticeIntervalPredictor predictor;
+    predictor.prepare(kernel,ell);
+    const Jet zero{},unit{1.,0.};
+    const Row safe{100,0,0,0};
+    for (int n:{2,4}) {
+        for (double side:{-1.,1.}) {
+            const auto ramp=[](int i) { return Jet{.2+.1*i,.1}; };
+            require(predictor.emptyVarying(n,{100*side,0,0,0},unit,unit,side,ramp),
+                    "varying amplitude should admit empty spans on both sides");
+        }
+        for (int j=0;j<=n;++j) {
+            const auto flatZero=[&](int i) { return Jet{double(i!=j),0}; };
+            const auto steep=[&](int i) { return Jet{1.,i==j ? (j==0 ? -500. : 500.) : 0.}; };
+            require(!predictor.emptyVarying(n,safe,zero,zero,1,flatZero),
+                    "zero amplitude must fall back to fine traversal");
+            require(!predictor.emptyVarying(n,safe,unit,unit,1,steep),
+                    "amplitude derivative must contribute to the control handle");
+            if (j>0 && j<n) {
+                const auto uncertain=[&](int i) { return Jet{1.,i==j ? 1.e9 : 0.}; };
+                require(!predictor.emptyVarying(n,safe,zero,zero,1,uncertain),
+                        "amplitude derivative must scale the hidden jet residual margin");
+            }
+        }
+    }
+    // Independent physical convolutions check the two-step control bound.
+    // This local quadratic amplitude stays positive with nonzero slope.
+    NonstationaryLatticeGaussianRay ray(kernel,851);
+    int accepted=0,declined=0;
+    for (int i=0;i<512;++i) {
+        const auto amplitude=[&](int j) {
+            const double u=(i&1) ? j : 2-j;
+            const double slope=.1+.2*u;
+            return Jet{.2+.1*u+.1*u*u,(i&1) ? slope : -slope};
+        };
+        const auto knot=[&](int j,Jet s) {
+            auto p=ray.knot((i+j)*kernel.spacing,{s[0],ell,s[1]/kernel.spacing,0});
+            p[1]*=kernel.spacing;
+            return p;
+        };
+        const Jet left=knot(0,unit),right=knot(2,unit);
+        for (double side:{-1.,1.}) {
+            const Row mean{side*(i%6),-.2,.5,-.3};
+            if (!predictor.emptyVarying(2,mean,left,right,side,amplitude)) {
+                ++declined;
+                continue;
+            }
+            ++accepted;
+            for (int j=0;j<=2;++j) {
+                const auto p=knot(j,amplitude(j));
+                const double value=eval(mean,.5*j)+p[0];
+                const double slope=.5*derivative(mean,.5*j)+p[1];
+                require(side*value>0 && (j==0 || side*(value-slope/3)>0) &&
+                        (j==2 || side*(value+slope/3)>0),
+                        "varying prediction skipped an unsafe fine control");
+            }
+        }
+    }
+    require(accepted>0 && declined>0,"varying prediction should exercise both branches");
 }
 
 void testSharedKnotReuse() {
@@ -76,6 +218,8 @@ void testTransverseConditioning() {
 }
 
 int main() {
+    testIntervalPredictor();
+    testAmplitudePrediction();
     testSharedKnotReuse();
     testTransverseConditioning();
     constexpr float ell = 0.2f, sigma = 0.02f;

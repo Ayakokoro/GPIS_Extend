@@ -48,7 +48,7 @@ public:
     : _baseEll(baseEll),_maxEll(maxEll),_maxSigma(maxSigma),_maxSigmaSlope(maxSigmaSlope),
       _maxEllSlope(maxEllSlope),_shape(1.f,1.f,float(spacingInEll),radiusInEll),
       spacing(minEll/Base*_shape.spacing) {
-        if (!(baseEll>0 && minEll>0 && minEll<=maxEll && maxSigma>0 &&
+        if (!(baseEll>0 && minEll>0 && minEll<=maxEll && maxSigma>=0 &&
               maxSigmaSlope>=0 && maxEllSlope>=0 && std::isfinite(baseEll) &&
               std::isfinite(maxEll) && std::isfinite(maxSigma) && std::isfinite(maxSigmaSlope) &&
               std::isfinite(maxEllSlope)))
@@ -132,6 +132,7 @@ public:
     };
     EndpointJet endpoint(double t,const LatticeNoiseParameters &p,int side) const {
         const auto b=_kernel.blend(p.ell,(p.ellSlope>0 ? side : p.ellSlope<0 ? -side : 0));
+        if (p.sigma==0 && p.sigmaSlope==0) return {0.,0.,b.atBoundary && p.ellSlope!=0.};
         const auto lo=evaluateLayer(b.level,b.lowEll,t),hi=evaluateLayer(b.level+1,b.highEll,t);
         const double unit=b.lowWeight*lo.value+b.highWeight*hi.value;
         const double width=b.lowDerivative*lo.value+b.highDerivative*hi.value;
@@ -172,8 +173,16 @@ public:
     // sum. The stationary level's birth value and derivative are independent,
     // so the four-variable projection can be passed back to its exact spline
     // conditioner without constraining each octave to the total observation.
-    void condition(const LatticeNoiseParameters &p,double value,std::optional<double> slope) {
+    void condition(const LatticeNoiseParameters &birth,double value,std::optional<double> slope) {
+        auto p=birth;
         _layers.clear();
+        // At zero amplitude, project a nonzero derivative row onto the
+        // blended unit field, or restore the prior if no random row remains.
+        if (!p.reduceBirth(value,slope)) {
+            LatticeGaussianRay prior(_kernel._shape,_seed);
+            _bound=_kernel.controlBound(prior.absoluteBound(),prior.absoluteSlopeBound());
+            return;
+        }
         const auto blend=_kernel.blend(p.ell,(p.ellSlope>0)-(p.ellSlope<0));
         const std::array<double,2> ell{blend.lowEll,blend.highEll};
         const std::array<double,2> w{blend.lowWeight,blend.highWeight};

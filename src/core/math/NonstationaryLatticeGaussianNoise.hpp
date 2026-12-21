@@ -9,11 +9,42 @@ namespace Tungsten {
 // unit world distance on this ray.
 struct LatticeNoiseParameters {
     double sigma, ell, sigmaSlope, ellSlope;
+
+    bool valid() const {
+        return ell>0 && sigma>=0 && std::isfinite(ell) && std::isfinite(sigma) &&
+               std::isfinite(sigmaSlope) && std::isfinite(ellSlope);
+    }
+
+    // Reduce a copy of the birth observation to its stochastic rows. For
+    // F = sigma Z, sigma=0 forces F=0. At a ramp crease F'=sigma' Z can
+    // still constrain the unit field's value. On a plateau both rows
+    // vanish and the posterior is the prior. The flight's Hermite endpoint
+    // correction handles residual roundoff in deterministic observations.
+    bool reduceBirth(double &value, std::optional<double> &slope) {
+        if (!valid()) throw std::runtime_error("invalid lattice birth parameters");
+        if (sigma>0) return true;
+        if (!slope || sigmaSlope==0) return false;
+        value=*slope/sigmaSlope;
+        if (!std::isfinite(value)) throw std::runtime_error("nonfinite lattice ramp observation");
+        sigma=1.;
+        sigmaSlope=0.;
+        slope.reset();
+        return true;
+    }
 };
 
 class NonstationaryLatticeGaussianKernel {
     static constexpr double Normalization = 0.8932438417380023; // (2/pi)^(1/4)
     double _taperWidth, _boundPerCoefficient;
+    struct Tap {
+        std::int64_t offset;
+        double ds, dz, width;
+    };
+    struct Stencil {
+        double ell=0;
+        std::vector<Tap> taps;
+    };
+    std::array<Stencil,2> _plateaus;
 public:
     const double spacing, radiusInEll;
 
@@ -21,7 +52,7 @@ public:
             double maxSigmaSlope, double maxEllSlope, double spacingInEll=.5, double radius=3.)
         : _taperWidth(std::min(.5,radius*.5)), spacing(spacingInEll*minEll), radiusInEll(radius)
     {
-        if (!(minEll>0 && maxEll>=minEll && maxSigma>0 && maxSigmaSlope>=0 && maxEllSlope>=0 &&
+        if (!(minEll>0 && maxEll>=minEll && maxSigma>=0 && maxSigmaSlope>=0 && maxEllSlope>=0 &&
               spacing>0 && radius*minEll>spacing && std::isfinite(maxSigma) &&
               std::isfinite(maxSigmaSlope) && std::isfinite(maxEllSlope) &&
               std::isfinite(spacing) && std::isfinite(radius) &&
@@ -56,18 +87,10 @@ public:
         return (1.+2e-6)*Normalization*(maxSigma*valueSum+spacing*slope/3.);
     }
 
-    // Pass each active coefficient's value weight, directional derivative,
-    // partial derivative w.r.t. amplitude, and partial w.r.t. width.
+private:
     template<typename Callback>
-    void forEachKnot(double t, const LatticeNoiseParameters &p, Callback &&visit) const {
-        const double grid=t/spacing;
-        if (!(p.ell>0 && p.sigma>0 && std::isfinite(p.ell) && std::isfinite(p.sigma) &&
-              std::isfinite(p.sigmaSlope) && std::isfinite(p.ellSlope) &&
-              std::abs(grid)<0x1p52))
-            throw std::runtime_error("invalid nonstationary lattice knot");
-        const auto cell=static_cast<std::int64_t>(std::floor(grid));
-        const double fraction=grid-double(cell);
-        const double h=spacing/p.ell, amplitude=Normalization*std::sqrt(h);
+    void basis(std::int64_t cell,double fraction,double ell,Callback &&visit) const {
+        const double h=spacing/ell, amplitude=Normalization*std::sqrt(h);
         const double ratioStep=std::exp(-2*h*h);
         // Walk outwards from the Gaussian's peak. The ratio of successive
         // Gaussian values itself forms a geometric progression on each side.
@@ -91,20 +114,64 @@ public:
                 }
                 const double ds=gaussian*window;
                 const double dz=gaussian*(windowSlope-2*z*window);
-                const double de=(-.5*ds-z*dz)*(p.sigma/p.ell);
-                const double slope=p.sigmaSlope*ds+p.ellSlope*de+dz*(p.sigma/p.ell);
-                visit(first+std::int64_t(side)*k,p.sigma*ds,slope,ds,de);
+                visit(first+std::int64_t(side)*k,ds,dz,-.5*ds-z*dz);
                 gaussian*=ratio;
                 ratio*=ratioStep;
             }
         }
+    }
+
+public:
+    // Compile the actual values at the ends of procedural ramps, whose
+    // outward-rounded bounds can differ from the plateaus. Call once before
+    // sharing this kernel. Off-grid evaluations always use the general path.
+    void cachePlateaus(double ellA, double ellB) {
+        for (int i=0;i<2;++i) {
+            auto &table=_plateaus[i];
+            table.taps.clear();
+            table.ell=0;
+            const double ell=i==0 ? ellA : ellB;
+            if (!(ell>0 && std::isfinite(ell)) || (i==1 && ellA==ellB) ||
+                radiusInEll*ell/spacing>32768.) continue;
+            basis(0,0,ell,[&](std::int64_t index,double ds,double dz,double width) {
+                table.taps.push_back({index,ds,dz,width});
+            });
+            table.ell=ell;
+        }
+    }
+
+    // Pass each active coefficient's value weight, directional derivative,
+    // partial derivative w.r.t. amplitude, and partial w.r.t. width.
+    template<typename Callback>
+    void forEachKnot(double t, const LatticeNoiseParameters &p, Callback &&visit) const {
+        const double grid=t/spacing;
+        if (!p.valid() || !(std::abs(grid)<0x1p52))
+            throw std::runtime_error("invalid nonstationary lattice knot");
+        const auto cell=static_cast<std::int64_t>(std::floor(grid));
+        const double fraction=grid-double(cell);
+        const double amplitudeOverEll=p.sigma/p.ell;
+        auto accumulate=[&](std::int64_t j,double ds,double dz,double width) {
+            const double de=width*amplitudeOverEll;
+            const double slope=p.sigmaSlope*ds+p.ellSlope*de+dz*amplitudeOverEll;
+            visit(j,p.sigma*ds,slope,ds,de);
+        };
+        if (fraction==0) {
+            for (const auto &table:_plateaus) {
+                if (p.ell!=table.ell) continue;
+                for (const auto &tap:table.taps)
+                    accumulate(cell+tap.offset,tap.ds,tap.dz,tap.width);
+                return;
+            }
+        }
+        basis(cell,fraction,p.ell,accumulate);
     }
 };
 
 class NonstationaryLatticeGaussianRay : private LatticeGaussianSamples {
     const NonstationaryLatticeGaussianKernel &_kernel;
     std::int64_t _first=0;
-    std::vector<double> _conditioned;
+    Buffer<double,96> _conditioned;
+    double _correctionNormSq=0;
     double _maxCoefficient=PriorCoefficientBound;
     struct Endpoint { double value=0, slope=0; };
     mutable double _lastT=std::numeric_limits<double>::quiet_NaN();
@@ -115,7 +182,15 @@ class NonstationaryLatticeGaussianRay : private LatticeGaussianSamples {
         if (_lastT==t && p.sigma==_lastParameters.sigma && p.ell==_lastParameters.ell &&
             p.sigmaSlope==_lastParameters.sigmaSlope && p.ellSlope==_lastParameters.ellSlope)
             return _lastEndpoint;
+        // This shortcut applies to the axial jet only. Transverse queries
+        // still need the amplitude partial derivative on a ramp plane.
+        if (p.sigma==0 && p.sigmaSlope==0 && p.valid() && std::abs(t/_kernel.spacing)<0x1p52)
+            return {};
         Endpoint e;
+        // Variable-width kernels can expand at either side of the active
+        // window. Include the possible extra tap at either support edge.
+        const double span=2*_kernel.radiusInEll*p.ell/_kernel.spacing;
+        if (span>125.) reserveWindow(std::size_t(std::min(65536.,span+3.)));
         _kernel.forEachKnot(t,p,[&](std::int64_t j,double b,double d,double,double) {
             const double z=coefficient(j);
             e.value+=b*z;
@@ -129,7 +204,7 @@ public:
         : LatticeGaussianSamples(seed), _kernel(kernel) {}
 
     double coefficient(std::int64_t index) const {
-        const auto offset=static_cast<std::uint64_t>(index-_first);
+        const auto offset=std::uint64_t(index)-std::uint64_t(_first);
         return offset<_conditioned.size() ? _conditioned[size_t(offset)] : prior(index);
     }
 
@@ -141,23 +216,37 @@ public:
 
     // Orthogonalize the derivative row against the value row. This realizes
     // A^T(AA^T)^-1 without subtracting nearly equal squared norms.
-    void condition(const LatticeNoiseParameters &p, double value, std::optional<double> slope) {
+    void condition(const LatticeNoiseParameters &birth, double value, std::optional<double> slope) {
+        auto p=birth;
+        if (!p.reduceBirth(value,slope)) {
+            _conditioned.reset(0);
+            _first=0;
+            _maxCoefficient=PriorCoefficientBound;
+            _correctionNormSq=0;
+            _lastT=std::numeric_limits<double>::quiet_NaN();
+            return;
+        }
         struct Weight { double b=0,d=0; };
-        const int radius=int(std::ceil(_kernel.radiusInEll*p.ell/_kernel.spacing));
+        const double reach=_kernel.radiusInEll*p.ell/_kernel.spacing;
+        if (!(reach>0 && reach<std::numeric_limits<int>::max()/2))
+            throw std::runtime_error("invalid nonstationary lattice support at birth");
+        const int radius=int(std::ceil(reach));
         _first=-radius;
         const size_t count=2*size_t(radius)+1;
-        _conditioned.assign(count,0);
-        std::vector<Weight> rows(count);
+        reserveWindow(count);
+        double *conditioned=_conditioned.reset(count);
+        Buffer<Weight,96> scratch;
+        Weight *rows=scratch.reset(count);
         double variance=0,cross=0,oldValue=0;
         // The two extreme indices can have zero weight at t=0 but contribute
         // just beyond the birth. Preserve their prior samples as well.
-        for (size_t i=0;i<count;++i) _conditioned[i]=prior(_first+std::int64_t(i));
+        for (size_t i=0;i<count;++i) conditioned[i]=prior(_first+std::int64_t(i));
         _kernel.forEachKnot(0,p,[&](std::int64_t j,double b,double d,double,double) {
             const size_t i=size_t(j-_first);
             rows[i]={b,d};
             variance+=b*b;
             cross+=b*d;
-            oldValue+=b*_conditioned[i];
+            oldValue+=b*conditioned[i];
         });
         if (!(variance>0)) throw std::runtime_error("zero lattice variance at conditioned birth");
         const double valueGain=(value-oldValue)/variance;
@@ -168,17 +257,29 @@ public:
             for (size_t i=0;i<count;++i) {
                 rows[i].d-=projection*rows[i].b;
                 norm+=rows[i].d*rows[i].d;
-                oldOrthogonalSlope+=rows[i].d*_conditioned[i];
+                oldOrthogonalSlope+=rows[i].d*conditioned[i];
             }
             if (!(norm>0)) throw std::runtime_error("singular lattice slope at conditioned birth");
             slopeGain=(*slope-projection*value-oldOrthogonalSlope)/norm;
         }
         _maxCoefficient=PriorCoefficientBound;
+        _correctionNormSq=0;
         for (size_t i=0;i<count;++i) {
-            _conditioned[i]+=valueGain*rows[i].b+slopeGain*rows[i].d;
-            _maxCoefficient=std::max(_maxCoefficient,std::abs(_conditioned[i]));
+            const double before=conditioned[i];
+            conditioned[i]+=valueGain*rows[i].b+slopeGain*rows[i].d;
+            const double delta=conditioned[i]-before;
+            _correctionNormSq+=delta*delta;
+            _maxCoefficient=std::max(_maxCoefficient,std::abs(conditioned[i]));
         }
         _lastT=std::numeric_limits<double>::quiet_NaN();
+    }
+
+    double correctionNorm() const { return std::sqrt(_correctionNormSq); }
+
+    // Total slope is per unit world distance, before Hermite scaling.
+    std::array<double,2> knot(double t,const LatticeNoiseParameters &p) const {
+        const auto e=evaluate(t,p);
+        return {e.value,e.slope};
     }
 
     double absoluteBound() const { return _maxCoefficient*_kernel.boundPerCoefficient(); }

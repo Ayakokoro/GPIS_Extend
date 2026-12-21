@@ -89,16 +89,17 @@ void ClassicGlobalMedium::fromJson(JsonPtr value, const Scene &scene)
     _covariance = scene.fetchCovarianceFunction(gp.getRequiredMember("covariance"));
     if (auto material = value["material"]) {
         material.getField("type", _materialType);
-        if (_materialType == "mirror" || _materialType == "lambert") {
+        if (_materialType == "mirror" || _materialType == "lambert" || _materialType == "conductor") {
             material.getField("albedo", _mirrorAlbedo);
             for (int i = 0; i < 3; ++i)
                 if (!std::isfinite(_mirrorAlbedo[i]) || _mirrorAlbedo[i] < 0.0 || _mirrorAlbedo[i] > 1.0)
                     material.parseError("classic_global: albedo must be finite and in [0,1]");
-        } else if (_materialType == "conductor") {
+        }
+        if (_materialType == "conductor") {
             material.getField("eta", _eta);
             material.getField("k", _k);
             material.getField("force_unit_fresnel", _forceUnitFresnel);
-        } else {
+        } else if (_materialType != "mirror" && _materialType != "lambert") {
             material.parseError("classic_global material type must be conductor, mirror or lambert");
         }
     }
@@ -120,9 +121,9 @@ void ClassicGlobalMedium::fromJson(JsonPtr value, const Scene &scene)
 rapidjson::Value ClassicGlobalMedium::toJson(Allocator &allocator) const
 {
     JsonObject material{allocator, "type", _materialType};
-    if (_materialType == "mirror" || _materialType == "lambert")
+    if (_materialType != "conductor" || _mirrorAlbedo!=Vec3d(1.0))
         material.add("albedo", _mirrorAlbedo);
-    else
+    if (_materialType == "conductor")
         material.add("eta", _eta, "k", _k, "force_unit_fresnel", _forceUnitFresnel);
     JsonObject result{JsonSerializable::toJson(allocator), allocator,
         "type", "classic_global",
@@ -163,6 +164,11 @@ void ClassicGlobalMedium::prepareForRender()
             }
         _ndf = std::make_unique<ClassicGlobal::GaussianNdf>(c);
     }
+    prepareMeanForRender();
+}
+
+void ClassicGlobalMedium::prepareMeanForRender()
+{
     _sdfGrid.reset();
     double automaticBound = -1.0;
     if (dynamic_cast<HomogeneousMean *>(_mean.get())) automaticBound = 0.0;
@@ -222,7 +228,7 @@ double ClassicGlobalMedium::extinction(const Vec3d &p, const Vec3d &travelDirect
         return ClassicGlobal::density(s.normalizedMean,1.0)*ClassicGlobal::negativePartMean(
             w.dot(s.gradientMean),std::sqrt(w.dot(s.gradientCovariance*w)));
     }
-    return ClassicGlobal::density(meanValue(p), _sigma)*_ndf->projectedArea(eigen(meanGradient(p)), w);
+    return ClassicGlobal::density(meanValue(p), _sigma)*ndf().projectedArea(eigen(meanGradient(p)), w);
 }
 
 ClassicGlobal::PointStatistics ClassicGlobalMedium::pointStatistics(const Vec3d &p) const
@@ -230,12 +236,12 @@ ClassicGlobal::PointStatistics ClassicGlobalMedium::pointStatistics(const Vec3d 
     const double mean = meanValue(p);
     const Eigen::Vector3d gradient = eigen(meanGradient(p));
     if (_nonstationary) return _nonstationary->statistics(p,mean,gradient);
-    return {_sigma, mean/_sigma, gradient/_sigma, _ndf->covariance()/(_sigma*_sigma)};
+    return {_sigma, mean/_sigma, gradient/_sigma, ndf().covariance()/(_sigma*_sigma)};
 }
 
 double ClassicGlobalMedium::phasePdf(const Vec3d &p, const Eigen::Vector3d &wi, const Eigen::Vector3d &wo) const
 {
-    if (!_nonstationary) return _ndf->phasePdf(eigen(meanGradient(p)),wi,wo);
+    if (!_nonstationary) return ndf().phasePdf(eigen(meanGradient(p)),wi,wo);
     const auto s = pointStatistics(p);
     return ClassicGlobal::GaussianNdf(s.gradientCovariance).phasePdf(s.gradientMean,wi,wo);
 }
@@ -243,19 +249,19 @@ double ClassicGlobalMedium::phasePdf(const Vec3d &p, const Eigen::Vector3d &wi, 
 Eigen::Vector3d ClassicGlobalMedium::sampleVisibleNormal(const Vec3d &p, const Eigen::Vector3d &w,
                                                        PathSampleGenerator &sampler) const
 {
-    if (!_nonstationary) return _ndf->sampleVisibleNormal(eigen(meanGradient(p)),w,sampler);
+    if (!_nonstationary) return ndf().sampleVisibleNormal(eigen(meanGradient(p)),w,sampler);
     const auto s = pointStatistics(p);
     return ClassicGlobal::GaussianNdf(s.gradientCovariance).sampleVisibleNormal(s.gradientMean,w,sampler);
 }
 
 double ClassicGlobalMedium::fieldSigma() const
 {
-    if (_nonstationary) throw std::runtime_error("classic_global: fieldSigma requires a position; use pointStatistics(p).sigma");
+    if (!_ndf) throw std::runtime_error("classic_global: fieldSigma requires a stationary field");
     return _sigma;
 }
 const ClassicGlobal::GaussianNdf &ClassicGlobalMedium::ndf() const
 {
-    if (_nonstationary) throw std::runtime_error("classic_global: nonstationary NDF requires pointStatistics(p)");
+    if (!_ndf) throw std::runtime_error("classic_global: no stationary NDF for this field");
     return *_ndf;
 }
 
@@ -384,7 +390,8 @@ Vec3f ClassicGlobalMedium::signedReflectance(double incidentCosine) const
     // Mirror and Lambert micro-materials return constant albedo. Their angular
     // scattering differs; the conductor retains its angle-dependent Fresnel.
     if (_materialType == "mirror" || _materialType == "lambert") return Vec3f(_mirrorAlbedo);
-    if (_forceUnitFresnel) return Vec3f(1.0f);
+    const Vec3f tint(_mirrorAlbedo);
+    if (_forceUnitFresnel) return tint;
     const double c = std::clamp(incidentCosine, -1.0, 1.0);
     // The native conductor BSDF passes the signed incident cosine to Fresnel
     // even for a reflection sampled on the back of a GP entry event.
@@ -396,9 +403,9 @@ Vec3f ClassicGlobalMedium::signedReflectance(double incidentCosine) const
             weight[i]=_eta[i]==1.0 && _k[i]==0.0 ? 0.0f
                 : Fresnel::conductorReflectance(float(_eta[i]),float(_k[i]),float(c));
         }
-        return weight;
+        return tint*weight;
     }
-    if (c == 0.0) return Vec3f(1.0f);
+    if (c == 0.0) return tint;
     Vec3f result;
     for (int i = 0; i < 3; ++i) {
         const std::complex<double> index(_eta[i], _k[i]);
@@ -408,6 +415,6 @@ Vec3f ClassicGlobalMedium::signedReflectance(double incidentCosine) const
         const auto rp = (n2*c-gamma)/(n2*c+gamma);
         result[i] = float(0.5*(std::norm(rs) + std::norm(rp)));
     }
-    return result;
+    return tint*result;
 }
 }

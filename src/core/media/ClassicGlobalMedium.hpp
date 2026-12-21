@@ -26,6 +26,9 @@ protected:
     double _sigma, _lipschitz, _gradientBound, _trackingStep;
     double _configuredLipschitz, _configuredGradientBound;
 
+    // This initialization is also used by lattice fields with degenerate
+    // (zero-amplitude) regions, for which a Gaussian NDF is undefined.
+    void prepareMeanForRender();
     double track(PathSampleGenerator &sampler, const Ray &ray,
                  bool sampleCollision, double &eventT) const;
     // Shared classic distance law, before material/gradient sampling or advance.

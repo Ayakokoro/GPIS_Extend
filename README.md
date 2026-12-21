@@ -57,15 +57,15 @@ to build only the other medium implementations.
 ## Fixed-lattice cubic GPIS
 
 `lattice_cubic_gpis` combines seeded Gaussian coefficients with a compact cubic
-kernel on each ray. A fresh flight samples an unconditional field at a jittered
-entry point (width `step_size`, default 0.01 world units). A negative value
-records a hit there. From a positive entry it tests the whole polynomial between
-voxel faces and kernel knots for the first downcrossing. The same medium
-handles continuation and shadow rays. For a locally isotropic `proc_nonstationary`
-SE, the lattice uses half the minimum length scale by default and the kernel
-radius follows the local length scale. See the [stationary scene](data/example-scenes/lattice-cubic-gpis/shaderball.json),
-[nonstationary scene](data/example-scenes/lattice-cubic-gpis/shaderball-nonstationary.json)
-and [model and render instructions](data/example-scenes/lattice-cubic-gpis/README.md).
+kernel on each ray. A fresh flight reads the sign at its near point, then looks
+for the first crossing in the corresponding direction. The same medium handles
+Renewal+ continuation and shadow rays. The default spacing is half the minimum
+correlation length for locally isotropic SE fields. The CPU implementation
+accepts stationary, procedural and tabulated parameter fields. See the
+[stationary scene](data/example-scenes/lattice-cubic-gpis/shaderball.json),
+[nonstationary scene](data/example-scenes/lattice-cubic-gpis/shaderball-nonstationary.json),
+[model and render instructions](data/example-scenes/lattice-cubic-gpis/README.md)
+and [acceleration options and paired benchmarks](docs/lattice-acceleration.md).
 
 ## Adaptive function-space GPIS
 

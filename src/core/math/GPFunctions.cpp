@@ -2,6 +2,7 @@
 #include <math/Mat4f.hpp>
 #include <math/MathUtil.hpp>
 #include <math/Angle.hpp>
+#include <stdexcept>
 
 #include "io/Scene.hpp"
 #include "io/MeshIO.hpp"
@@ -1370,8 +1371,9 @@ void GridNonstationaryCovariance::fromJson(JsonPtr value, const Scene& scene) {
 
 rapidjson::Value GridNonstationaryCovariance::toJson(Allocator& allocator) const {
     return JsonObject{ NonstationaryCovariance::toJson(allocator), allocator,
-                       "type", "nonstationary",
+                       "type", "grid_nonstationary",
                        "cov", *_stationaryCov,
+                       "multiResolutionGrid", _multiResolutionGrid,
                        "variance", *_variance,
                        "offset", _offset,
                        "scale", _scale,
@@ -1385,6 +1387,8 @@ rapidjson::Value GridNonstationaryCovariance::toJson(Allocator& allocator) const
 }
 
 void GridNonstationaryCovariance::loadResources() {
+    if (!_variance || !_stationaryCov)
+        throw std::runtime_error("grid_nonstationary requires a variance grid and a stationary base covariance");
     _variance->loadResources();
     _stationaryCov->loadResources();
 

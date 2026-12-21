@@ -1,0 +1,112 @@
+# Tungsten CPU Lattice GPIS 加速
+
+## 入口和兼容性
+
+在 `lattice_cubic_gpis` 的同一条 CPU 路径中实现。入口为 [LatticeCubicGpisMedium.cpp](../src/core/media/LatticeCubicGpisMedium.cpp)。直接光可见性、主路径和 Renewal+ 后续飞行共享遍历。原先的 `sparse_conv_noise`、CUDA SE 后端、独立的 `adaptive_function_space_gaussian_process` 仍使用各自的算法。基准脚本在输出目录生成场景副本。
+
+原来已经有三线性 SDF 的分段三次限制、Hermite 噪声、条件化、16³/8³ 宏块、保守裁剪、全局正侧 3σ、相邻噪声段的端点缓存和三次下穿求根。保留旧场景的默认选项，新增概率近似必须显式启用。下面给出可合并到单层介质对象的配置片段。
+
+```json
+{
+  "type": "lattice_cubic_gpis",
+  "correlation_context": "renewal+",
+  "lattice_spacing_in_ell": 0.5,
+  "kernel_radius_in_ell": 3.0,
+  "geometry_pruning": true,
+  "geometry_pruning_mode": "three_sigma",
+  "lattice_band_sigma": 3.0,
+  "lattice_octree": true,
+  "lattice_leaf_size": 1,
+  "lattice_node_sigma": 6.0,
+  "lattice_adaptive_steps": 4
+}
+```
+
+| 字段 | 默认 | 用途 |
+|---|---:|---|
+| `geometry_pruning` | true | 关闭会禁用空间裁剪和自适应预测，保留计算缓存 |
+| `geometry_pruning_mode` | conservative | 保守模式使用有限系数界。three_sigma 允许概率性跳过 |
+| `lattice_band_sigma` | 3 | three_sigma 使用的均值带宽倍数。调大可检验尾部裁剪的影响 |
+| `lattice_octree` | false | three_sigma 下构建两侧稀疏掩码。关闭时保留原来的全局正侧判定 |
+| `lattice_leaf_size` | 1 | 以 SDF 格子为单位，允许 8、4、2、1，1 表示细分到单个体素 |
+| `lattice_node_sigma` | 0 | 大于零时开启节点自适应。数值是噪声导数 RMS 的倍数，越大越保守。需要 three_sigma |
+| `lattice_adaptive_steps` | 0 | 单层内可取 0、2、4。2 使用有限系数余量，4 启用 4→2→1 概率预测。4 需要 three_sigma |
+| `lattice_spacing_in_ell` | 0.5 | 单层的固定世界格距 Δ = 0.5 ℓmin。跳步时不改变格距、相位或随机系数的编号 |
+| `kernel_radius_in_ell` | 3 | 单层卷积在局部 ℓ 单位下的支撑半径。它和场的 3σ 均值带宽独立 |
+
+## 空间遍历与自适应
+
+1. **双侧区域跳过。** [GpisSdfGrid.cpp](../src/core/media/GpisSdfGrid.cpp) 复用 8³ 宏块索引。每块取覆盖范围内的振幅上界，仿射变换后对包围盒求界，钳制边界块回退全局值。只对混合块分配正负侧位掩码，每块 128 字节。用八个角点对每个子体素分类，4³ 与 2³ 子树分别对应 64 位和 8 位。大于 8³ 的同号父节点合并，在子块中记录可直接跳出的祖先尺度。搜索下穿仅跳过正侧，搜索上穿仅跳过负侧。未开新选项时沿用旧宏块。
+2. **跨体素跳步。** 令 s 为搜索侧符号，H 为当前节点内有向均值最大下降幅度，Lm 为沿射线的下降率上界。求使 `min(Lm d,H) + Ln d < s F(t)` 成立的距离。当前噪声段使用三次噪声的一阶导数曲线的 Bézier 控制值界定 Ln。8³ 子节点按覆盖的振幅和相关长度计算局部噪声导数估计，16³ 父节点取子节点最大值。越过当前段时采用导数统计余量，条件化影响范围内额外计入系数修正的范数。落点取实际体素面。对局部 ℓ 远大于全局 Δ 的程序化场，还可依当前 8³ 宏块的均值下界和局部参数变化界直接跨越若干完整格距，落到原格点。不跨参数导数折点。
+3. **体素内预测。** [LatticeIntervalPredictor.hpp](../src/core/math/LatticeIntervalPredictor.hpp) 从实际有限卷积模板预计算端点条件下的中点和四分点权重。检查内部值和左右两个三次 Bézier 控制点，未通过时回退。适用于一个均值体素中、宽度固定且匹配预计算模板、已离开出生修正支撑的完整区间。变化振幅使用乘积法则 `N′ = σ′ W + σ W′`。跨宽度变化区、折点、小段或没有预计算模板时直接求细段。双层格点支持掩码和段内实际导数跳过，拒绝单层预测器。
+4. **求交与复用。** 随机系数以绝对格点编号寻址，滑动环形窗口从 128 槽按需增长至 65,536 槽。缓存常宽模板、体素角点和面时间。参数网格的共享面可复用一次卷积，同时保留两侧各自的梯度。所有需要距离的候选段仍由原来的三次多项式求首根。只查遮挡时找到第一个有效单调根区间即可提前返回。
+5. **条件化。** 起点采用原 Renewal+ 残差观测，保留入射符号、转向、透明延续和详细求交中的修正。无需等完整出生支撑退出才开始查询八叉树。零幅值平台直接退化为均值场，零幅值且轴向幅值导数非零时使用非零的单个观测方向。
+
+三倍标准差只是概率裁剪，四步预测使用 4.25 倍残差标准差，跨段导数估计同样有风险。三者都不能保证整条射线无漏交。严格回归使用 `off` 和 `conservative`，近似误差分别对比 `octree` 与 `off`、`both` 与 `octree`。
+
+## 场景与比较口径
+
+- `native-stationary`、`native-varying` 使用 [原生 Lattice 样例](../data/example-scenes/lattice-cubic-gpis/README.md)，直接沿用原 GP、材质、相机和 0.005 间距 SDF。需要样例说明中的本地 VDB。
+- `dragon` 使用自带 `dragon-sparse-conv-ensemble.json` 里的程序化参数，原二次插值均值使用已有的 519×263×263 世界空间线性 SDF，间距 0.0078125。可以用 `--dragon-mean` 指定其他离线重采样结果。
+- `shaderball` 使用原场景的平稳参数和 0.01 间距的线性 SDF。`shaderball-short` 只把相关长度改到 0.002，专用于测试体素内长区间预测。
+- `chess-set` 保留黑白两组 VDB、振幅降到零的变化场和 Ir 导体颜色。导体的可选 `albedo` 乘到 Fresnel 权重，缺省为白色。
+- `coffee-mug` 直接读 `cup-3.vdb` 的均值和方差通道。[GridLatticeRayField.hpp](../src/core/media/GridLatticeRayField.hpp) 在均值网格顶点求原始振幅和相关长度，再三线性插值。原先的表面与体积分界阈值在格内被平滑，使用单层格点与统一的主镜面材质。这个变体只适合比较同一转换下的算法。
+- `statue` 可选择加载两个 1024 VDB，需足够内存存放两套稠密均值和加速结构，脚本采用常量 GP 材质。
+
+## 复现
+
+从 Tungsten 根目录运行。需要有 OpenVDB 的 Release 构建、Python 3.10+ 和 NumPy，生成图表另需 Matplotlib。
+
+```powershell
+cmake --build build --config Release --target tungsten lattice_gaussian_noise_test nonstationary_lattice_noise_test lattice_multires_covariance cubic_downcrossing_test lattice_first_hit_probe lattice_cubic_grid_test lattice_cubic_medium_test --parallel 4
+ctest --test-dir build -C Release -R "lattice|cubic_downcrossing" --output-on-failure
+python -B tools/benchmark_lattice_acceleration.py --output outputs/lattice-acceleration/paired --cases dragon shaderball shaderball-short --width 192 --threads 12 --spp 1 --seeds 41 73 137 --modes off legacy octree nodes adaptive both
+python -B tools/benchmark_lattice_acceleration.py --output outputs/lattice-acceleration/profile --cases dragon shaderball shaderball-short --width 96 --threads 12 --spp 1 --seeds 41 --modes off legacy octree nodes adaptive both conservative --lattice-info
+python -B tools/check_lattice_first_hits.py --output outputs/lattice-acceleration/first-hits --five-sigma
+python -B tools/summarize_lattice_acceleration.py outputs/lattice-acceleration/paired outputs/lattice-acceleration/profile --output outputs/lattice-acceleration/report --sheet --difference off --gain 8
+```
+
+`legacy` 为原先的全局单侧裁剪，`octree` 为双侧层次掩码，`nodes` 和 `adaptive` 分别在 octree 上开启节点跳步和体素内预测，`both` 同时打开两者。用 `--band-sigma 5` 可以放宽粗筛，用 `--two-level --cases dragon --modes off legacy octree nodes` 可复测双层。
+
+脚本输出场景副本、命令、各次渲染的线性 RGB PFM、PNG、日志、CSV 和 JSON。净时取渲染器的 Render time，进程总耗时还包括资产加载、建树和写图。计数器通过 `TUNGSTEN_LATTICE_STATS=1` 或 `--lattice-info` 单独启用。默认每个像素的每个样本独立重置随机数。`--tile-sampling` 复现旧版按图块共用随机数的行为，单个路径的长度变化可能扰动同图块其他像素。以配对种子的时间比中位数计算加速比。相同种子下的图像差异含多次反弹的路径分歧，无法直接换算为首碰漏交率。
+
+`check_lattice_first_hits.py` 另用 Tungsten 的 `lattice_first_hit_probe` 对单介质场景直接比较距离。每个轴取负向边界上的 10×10 条平行射线，向内发射，每条使用 8 个相同编号的独立实现。分别报告命中转未命中、未命中转命中，以及共同命中中距离差超过 10⁻⁵ 世界单位的数量。这个测试只测未条件化首段。
+
+## 本机验证记录
+
+在 Core i9-13900HX 上用 Windows Release、12 个渲染线程、1 spp 和独立像素随机数做完整路径追踪。固定 Δ = 0.5 ℓmin，所有单层场使用 3ℓ 的卷积支撑。下表单位为秒，均为净渲染时间，不含场景加载、预处理和写图。前 3 行取种子 41、73、137 的中位数，后 2 行仅测种子 41。各模式使用同一版可执行文件，legacy 列包含本次共用的计算缓存。
+
+| 场景 | 图像大小 | 关闭裁剪 | 原全局 3σ | 双侧八叉树 | 树和节点跳步 | 树和体素内预测 | 全开 |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Dragon | 192×96 | 0.945 | 0.159 | 0.102 | 0.123 | 0.127 | 0.124 |
+| Shaderball | 192×192 | 1.483 | 0.276 | 0.196 | 0.254 | 0.247 | 0.220 |
+| Shaderball，ℓ = 0.002 | 192×192 | 7.696 | 0.849 | 0.492 | 0.457 | 0.425 | 0.418 |
+| CoffeeMug | 128×171 | 2.327 | 1.894 | 0.788 | 0.745 | 1.210 | 1.203 |
+| ChessSet | 32×16 | 46.785 | 45.227 | 46.930 | 5.836 | 未单测 | 5.703 |
+
+- Dragon 和常规 Shaderball 的采样格距相对体素较大，体素内容不下多个完整间隔。只开八叉树的实测净时最短。短相关场有更多完整区间，体素内预测的收益更明显。
+- ChessSet 只有两个 16×16 渲染图块，线程利用率很低。局部相关长度和全局最短长度差距大，跨格点跳步有效。此处 7.93× 是相对原全局裁剪的单次时间比。它受画面尺寸、射线路径、硬件负载和调度影响。
+- CoffeeMug 上全开预测的净时比只开树长。节点跳步的净时最短，而计入加载和建树后，只开树的总耗时为 5.59 秒，节点跳步为 5.73 秒。建议根据是否重复渲染、是否能摊销建树成本选配置。
+- 以上场景在同一双侧掩码下，全开与只开树的线性 RGB 图像逐像素一致。与关闭裁剪相比，三组 192 像素宽场景的像素变化数依次为 28 / 55,296、106 / 110,592、851 / 110,592。CoffeeMug 和 ChessSet 的单次低分辨率图像均未检测到差异。
+
+另对两个原生 Lattice 场景直接加载原 609³ 三线性 VDB，以 128 像素宽、1 spp、种子 41 做兼容性检查。平稳和非平稳样例的 octree 与 both 图像均相同。相对 legacy 分别有 73 和 5 个像素变化。完整进程用了约 36 至 50 秒，净渲染只有约 0.04 至 0.13 秒。这批单次检查包含编译期间的系统负载，不能用于估计稳定加速比。另测双层 Dragon，关闭裁剪与 legacy 一致，octree 与 nodes 一致，两组之间相差 1 个像素。Statue 没有实测。
+
+固定射线独立验证如下。每组 2,400 次查询，以关闭裁剪的同一格点实现为参考。位置变化计数只包括共同命中的射线。
+
+| 场景 | 参考命中数 | 3σ 命中变未命中 | 3σ 未命中变命中 | 3σ 距离变化 > 10⁻⁵ | 最大绝对偏差 | 5σ 命中状态或距离变化 |
+|---|---:|---:|---:|---:|---:|---:|
+| Dragon | 279 | 0 | 0 | 0 | 0 | 0 |
+| Shaderball | 754 | 0 | 0 | 1 | 0.314545 | 0 |
+| Shaderball，ℓ = 0.002 | 777 | 1 | 0 | 5 | 0.114048 | 0 |
+
+在固定 3σ 掩码后，开关两项自适应得到的首碰记录在全部 7,200 个样本中一致。5σ 的结论限于这批样本，无法据此保证误差为零。对几何误差敏感的实验建议保留关闭裁剪或保守模式的配对参考。
+
+补充场景可用下列命令。运行后，`outputs/lattice-acceleration/report` 含逐模式耗时、误差表和差分图，`first-hits` 含每条射线的距离和汇总表。
+
+```powershell
+python -B tools/benchmark_lattice_acceleration.py --output outputs/lattice-acceleration/paired-grid --cases coffee-mug --width 128 --threads 12 --spp 1 --seeds 41 --modes off legacy octree nodes adaptive both
+python -B tools/benchmark_lattice_acceleration.py --output outputs/lattice-acceleration/paired-chess --cases chess-set --width 32 --threads 12 --spp 1 --seeds 41 --modes off legacy octree nodes both
+python -B tools/benchmark_lattice_acceleration.py --output outputs/lattice-acceleration/native --cases native-stationary native-varying --width 128 --threads 12 --spp 1 --seeds 41 --modes legacy octree both
+python -B tools/benchmark_lattice_acceleration.py --output outputs/lattice-acceleration/two-level --cases dragon --width 128 --threads 12 --spp 1 --seeds 41 --modes off legacy octree nodes --two-level
+python -B tools/summarize_lattice_acceleration.py outputs/lattice-acceleration/paired outputs/lattice-acceleration/paired-grid outputs/lattice-acceleration/paired-chess --output outputs/lattice-acceleration/report --sheet --difference off --gain 8
+```

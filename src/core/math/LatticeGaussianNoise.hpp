@@ -162,12 +162,16 @@ public:
     }
 };
 
-// Cache misses depend only on (seed,index), including after revisiting an evicted cell.
+// Consecutive knots touch overlapping intervals of coefficient indices. Keep
+// the active interval in a circular buffer. An eviction or an octree jump
+// changes only which normals are recomputed, never the (seed,index) mapping.
 class LatticeGaussianSamples {
     std::uint64_t _key;
-    static constexpr unsigned CacheSize = 32;
-    mutable std::array<std::int64_t,CacheSize> _indices;
-    mutable std::array<float,CacheSize> _values{};
+    static constexpr unsigned InlineSize = 128;
+    mutable std::array<float,InlineSize> _local{};
+    mutable std::vector<float> _large;
+    mutable std::uint64_t _begin=0;
+    mutable std::size_t _count=0;
 
     static std::uint64_t mix(std::uint64_t x) {
         // SplitMix64 finalizer. The two halves supply radius and angle.
@@ -177,30 +181,76 @@ class LatticeGaussianSamples {
     }
 
 protected:
+    // A flight can be copied when a transparent path branches. Do not keep
+    // pointers into its own inline storage across calls.
+    template<class T,std::size_t N>
+    class Buffer {
+        std::array<T,N> _small{};
+        std::vector<T> _large;
+        std::size_t _size=0;
+    public:
+        T *reset(std::size_t n) {
+            if (n>N) _large.resize(n);
+            _size=n;
+            return n<=N ? _small.data() : _large.data();
+        }
+        std::size_t size() const { return _size; }
+        const T &operator[](std::size_t i) const {
+            return _size<=N ? _small[i] : _large[i];
+        }
+    };
+
+    void reserveWindow(std::size_t n) const {
+        if (n<=InlineSize || n<=_large.size()) return;
+        // Very wide procedural kernels can exceed any useful cache budget.
+        // A bounded window remains correct even if taps must be regenerated.
+        constexpr std::size_t maxSize=65536;
+        if (_large.size()==maxSize) return;
+        std::size_t size=InlineSize;
+        while (size<n && size<maxSize) size*=2;
+        std::vector<float> next(size);
+        const float *data=_large.empty() ? _local.data() : _large.data();
+        const std::size_t mask=(_large.empty() ? InlineSize : _large.size())-1;
+        for (std::size_t i=0;i<_count;++i)
+            next[(_begin+i)&(size-1)]=data[(_begin+i)&mask];
+        _large.swap(next);
+    }
+
     // U >= 2^-32 in Box-Muller, so sqrt(-2 log(U)) <= 6.661.
     static constexpr float PriorCoefficientBound = 6.67f;
     FORCE_INLINE float prior(std::int64_t index) const {
-        const unsigned slot = static_cast<unsigned>(index) & (CacheSize-1);
-        if (_indices[slot] != index) {
-            const std::uint64_t hash = mix(std::uint64_t(index)+_key);
-            constexpr float unit = 1.0f/4294967296.0f;
-            const float u = (float(std::uint32_t(hash))+1)*unit;
-            const float angle = float(hash>>32)*(6.28318530718f*unit);
-            _values[slot] = std::sqrt(-2*std::log(u))*std::cos(angle);
-            _indices[slot] = index;
+        const std::uint64_t i=std::uint64_t(index);
+        const std::size_t mask=(_large.empty() ? InlineSize : _large.size())-1;
+        float &value=(_large.empty() ? _local.data() : _large.data())[i&mask];
+        const std::uint64_t offset=i-_begin;
+        if (offset<_count) return value;
+        // The nonstationary stencil walks away from the peak on both sides.
+        // Extend at either end, discarding just the opposite tap if full.
+        if (offset==_count) {
+            if (_count==mask+1) ++_begin;
+            else ++_count;
+        } else if (i+1==_begin) {
+            _begin=i;
+            if (_count<mask+1) ++_count;
+        } else {
+            _begin=i;
+            _count=1;
         }
-        return _values[slot];
+        const std::uint64_t hash = mix(i+_key);
+        constexpr float unit = 1.0f/4294967296.0f;
+        const float u = (float(std::uint32_t(hash))+1)*unit;
+        const float angle = float(hash>>32)*(6.28318530718f*unit);
+        value = std::sqrt(-2*std::log(u))*std::cos(angle);
+        return value;
     }
     explicit LatticeGaussianSamples(std::uint32_t seed)
-        : _key(mix(std::uint64_t(seed)+0x9e3779b97f4a7c15ULL))
-    {
-        _indices.fill(std::numeric_limits<std::int64_t>::min());
-    }
+        : _key(mix(std::uint64_t(seed)+0x9e3779b97f4a7c15ULL)) {}
 };
 
 class LatticeGaussianRay : private LatticeGaussianSamples {
     const LatticeGaussianKernel &_kernel;
-    std::vector<float> _conditioned;
+    Buffer<float,16> _conditioned;
+    double _correctionNormSq=0;
     float _maxCoefficient = PriorCoefficientBound;
     static constexpr std::int64_t NoKnot = std::numeric_limits<std::int64_t>::min();
     mutable std::int64_t _cachedKnot = NoKnot;
@@ -225,7 +275,9 @@ class LatticeGaussianRay : private LatticeGaussianSamples {
     }
 public:
     LatticeGaussianRay(const LatticeGaussianKernel &kernel, std::uint32_t seed)
-        : LatticeGaussianSamples(seed), _kernel(kernel) {}
+        : LatticeGaussianSamples(seed), _kernel(kernel) {
+        reserveWindow(_kernel._weights.size());
+    }
 
     // Both observations are residuals after subtracting the mean. At the
     // birth knot the value row is even and the derivative row is odd. Thus
@@ -234,11 +286,11 @@ public:
         _cachedKnot = NoKnot;
         if (_kernel._sigma == 0) return;
         const auto &rows = _kernel._origin;
-        _conditioned.resize(rows.size());
+        float *conditioned=_conditioned.reset(rows.size());
         float value = 0, slope = 0;
         for (std::size_t k=0; k<rows.size(); ++k) {
             const float z = prior(std::int64_t(k)+1-_kernel._radius);
-            _conditioned[k] = z;
+            conditioned[k] = z;
             value += rows[k].value*z;
             slope += rows[k].slope*z;
         }
@@ -246,10 +298,21 @@ public:
         const float slopeScale = includeDerivative ?
             (directionalDerivativeNoise*_kernel.spacing/_kernel._sigma-slope)*_kernel._invSlopeVariance : 0;
         _maxCoefficient = PriorCoefficientBound;
+        _correctionNormSq=0;
         for (std::size_t k=0; k<rows.size(); ++k) {
-            _conditioned[k] += rows[k].value*valueScale + rows[k].slope*slopeScale;
-            _maxCoefficient = std::max(_maxCoefficient,std::abs(_conditioned[k]));
+            const double before=conditioned[k];
+            conditioned[k] += rows[k].value*valueScale + rows[k].slope*slopeScale;
+            const double delta=conditioned[k]-before;
+            _correctionNormSq+=delta*delta;
+            _maxCoefficient = std::max(_maxCoefficient,std::abs(conditioned[k]));
         }
+    }
+
+    double correctionNorm() const { return std::sqrt(_correctionNormSq); }
+    // The last affected source is radius-1. Its right support edge is
+    // 2*radius-1, so this pads the last affected piece by another interval.
+    double correctionEnd() const {
+        return _conditioned.size() ? 2.*_kernel._radius*_kernel.spacing : 0.;
     }
 
     float absoluteBound() const { return _maxCoefficient*_kernel._boundPerCoefficient; }

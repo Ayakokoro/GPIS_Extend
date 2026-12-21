@@ -6,6 +6,7 @@
 #include "media/LatticeCubicGpisMedium.hpp"
 #include "media/LatticeNonstationaryParameters.hpp"
 #include "media/TwoLevelLatticeRayField.hpp"
+#include "media/GridLatticeRayField.hpp"
 #include "primitives/Cube.hpp"
 #include "sampling/IndependentPathSampler.hpp"
 #include "thread/ThreadUtils.hpp"
@@ -92,8 +93,9 @@ std::shared_ptr<LatticeCubicGpisMedium> load(const fs::path &path,bool prune,boo
                                              std::optional<float> stepSize=std::nullopt,
                                              const std::string &material=R"({"type":"mirror","albedo":1})",
                                              bool inheritFullGradient=false,
-                                             const std::string &extraFields="") {
-    const std::string covariance=varying
+                                             const std::string &extraFields="",
+                                             const std::string &customCovariance="") {
+    const std::string covariance=!customCovariance.empty() ? customCovariance : varying
         ? R"({"type":"proc_nonstationary","cov":{"type":"squared_exponential","sigma":1,"lengthScale":1},"var":{"type":"noise","noise":"left_right","min":0.012,"max":0.035,"start":-0.25,"end":0.23},"ls":{"type":"noise","noise":"front_back","min":0.09,"max":0.25,"start":0.018,"end":1.38}})"
         : R"({"type":"squared_exponential","sigma":0.02,"lengthScale":0.25})";
     const std::string json="{"+extraFields+R"("type":"lattice_cubic_gpis","geometry_pruning":)"+
@@ -199,6 +201,86 @@ void testOrdinaryDirectLighting(const fs::path &zeroMean) {
     for (unsigned i=0;i<3;++i)
         require(clear[i]>0 && blocked[i]>0,"direct-light check must exercise clear and blocked paths");
     require(endpointChangesVisibility>0,"a stale floor observation must change some control shadows");
+}
+
+void testGridParameters(const fs::path &path) {
+    using V=Eigen::Vector3d;
+    const std::string description=R"({"type":"grid_nonstationary","offset":1.5,"scale":0.02,
+        "surf_vol_amp_separate":true,"surf_vol_amp_thresh":0.045,"vol_amp_scale":0.5,
+        "surf_amp_scale":0.1,"vol_ls_scale":2,"surf_ls_scale":1,
+        "cov":{"type":"squared_exponential","sigma":1,"lengthScale":0.125},
+        "grid":{"type":"vdb","file":")"+path.generic_string()+R"(","density_name":"sdf","emission_name":"",
+        "request_sdf":false,"interpolate":"linear","normalize_size":false,"integration_method":"raymarching"}})";
+    JsonDocument doc(Path("grid-parameters.json"),description);
+    Scene scene;
+    const auto cov=std::dynamic_pointer_cast<GridNonstationaryCovariance>(scene.fetchCovarianceFunction(doc));
+    require(bool(cov),"grid covariance loader");
+    cov->loadResources();
+    rapidjson::Document allocator;
+    const auto exported=cov->toJson(allocator.GetAllocator());
+    require(std::string(exported["type"].GetString())=="grid_nonstationary" &&
+            exported.HasMember("variance") && exported.HasMember("multiResolutionGrid"),
+            "grid covariance must serialize with a registered type");
+    GpisSdfGrid g;
+    g.data.dimensions=Vec3i(4,4,34);
+    g.data.clampMin=Vec3f(0.f);
+    g.data.clampMax=Vec3f(2.f,2.f,32.f);
+    g.worldToIndex=16.*Eigen::Matrix3d::Identity();
+    g.translation=V(1,1,0);
+    const GridLatticeModel model(*cov,g,.5f,3.f);
+    require(model.minEll<model.maxEll,"grid test did not span threshold");
+    for (int side : {-1,1}) {
+        GridLatticeRayField field(model,V(0,0,side<0 ? 2. : 0.),side*V::UnitZ(),743);
+        for (int pass=0;pass<2;++pass) {
+            if (pass) field.condition(0.,.01);
+            for (int i=0;i<40;++i) {
+                const auto piece=field.piece((i%33)/16.);
+                const auto c=field.segment(piece);
+                const auto ref=field.realization.segment(piece.start,piece.end,
+                    field.at(piece.start,1),field.at(piece.end,-1));
+                for (int k=0;k<4;++k) close(c[k],ref[k],1.e-12,"grid one-sided jet reuse");
+            }
+        }
+    }
+}
+void testAcceleratedTraversal(const fs::path &path) {
+    const std::string flags=R"("lattice_octree":true,"lattice_leaf_size":1,"lattice_node_sigma":6,"lattice_adaptive_steps":4,)";
+    const std::string tint=R"({"type":"conductor","force_unit_fresnel":true,"albedo":[0.3,0.6,1]})";
+    const auto accelerated=load(path,true,false,"three_sigma","",std::nullopt,tint,false,flags);
+    require(accelerated->signedReflectance(.5)==Vec3f(.3f,.6f,1.f),"chess conductor tint");
+    rapidjson::Document doc;
+    const auto js=accelerated->toJson(doc.GetAllocator());
+    require(js["lattice_octree"].GetBool() && js["lattice_leaf_size"].GetInt()==1 &&
+            js["lattice_adaptive_steps"].GetInt()==4 && js["lattice_node_sigma"].GetFloat()==6,
+            "lattice acceleration serialization");
+    for (const std::string extra : {R"("lattice_leaf_size":3,)",R"("lattice_node_sigma":-1,)",
+            R"("lattice_adaptive_steps":3,)",R"("lattice_adaptive_steps":4,)"}) {
+        bool rejected=false;
+        try { load(path,true,false,"conservative","",std::nullopt,Mirror,false,extra); }
+        catch (const std::exception &) { rejected=true; }
+        require(rejected,"reject invalid or approximate conservative acceleration");
+    }
+    // Exact checks for resolution, derivative constraints and the two-step guard.
+    // On the blank half of a zero-amplitude ramp the ray is deterministic.
+    const std::string ramp=R"({"type":"proc_nonstationary","cov":{"type":"squared_exponential","sigma":1,"lengthScale":0.0125},"var":{"type":"noise","noise":"left_right","min":0,"max":0.01,"start":-0.25,"end":0.25}})";
+    const std::string fixed=R"({"type":"squared_exponential","sigma":0.01,"lengthScale":0.0125})";
+    for (const auto &cov : {fixed,ramp}) {
+        const auto plain=load(path,false,false,"","",std::nullopt,Mirror,false,"",cov);
+        const auto exact=load(path,true,false,"conservative","",std::nullopt,Mirror,false,
+                              R"("lattice_adaptive_steps":2,)",cov);
+        const auto fast=load(path,true,false,"three_sigma","",std::nullopt,Mirror,false,flags,cov);
+        for (unsigned i=0;i<32;++i) {
+            const bool zero=i%4==0 && cov==ramp;
+            const Ray r(Vec3f(zero ? -.375f : -.15f,0,2.f),Vec3f(zero ? 0.f : .083f,.013f,-1.f),0,3);
+            auto a=sampler(i),b=sampler(i),c=sampler(i);
+            const auto ref=plain->firstHitDistance(a,r,nullptr);
+            const auto tight=exact->firstHitDistance(b,r,nullptr);
+            const auto approx=fast->firstHitDistance(c,r,nullptr);
+            require(ref && tight && approx,"plate traversal missed");
+            close(*ref,*tight,1.e-6,"conservative two-step prediction changed a hit");
+            if (zero) close(*approx,2.,1.e-6,"zero-noise plate hit");
+        }
+    }
 }
 
 void testPruningModes(const fs::path &path) {
@@ -869,6 +951,8 @@ int main(int argc,char **argv) try {
     testProcessBoxExit();
     testParameterFields();
     writeMeanGrid(path);
+    testGridParameters(path);
+    testAcceleratedTraversal(path);
     testFreshEntry(path);
     testBackfaceScattering(path);
     testInwardZeroOffset(path);
