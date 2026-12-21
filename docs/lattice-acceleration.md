@@ -33,6 +33,21 @@
 | `lattice_adaptive_steps` | 0 | 单层内可取 0、2、4。2 使用有限系数余量，4 启用 4→2→1 概率预测。4 需要 three_sigma |
 | `lattice_spacing_in_ell` | 0.5 | 单层的固定世界格距 Δ = 0.5 ℓmin。跳步时不改变格距、相位或随机系数的编号 |
 | `kernel_radius_in_ell` | 3 | 单层卷积在局部 ℓ 单位下的支撑半径。它和场的 3σ 均值带宽独立 |
+| `lattice_multiresolution` | false | 选取两层独立平稳噪声，按局部相关长度加权，默认沿用 2.5 倍尺度 |
+| `lattice_dyadic` | false | 需同时开启 `lattice_multiresolution` 并使用 `proc_nonstationary`。启用 2 倍嵌套格点，层级从场景的实际最短相关长度开始 |
+
+### CPU 二进制多分辨率格点
+
+在双层介质中加入 `"lattice_dyadic": true`。两层共享本次自由程的弧长原点，独立生成随机系数。第 j 层使用 ℓⱼ = 2ʲ ℓmin 和 Δⱼ = `lattice_spacing_in_ell` × ℓⱼ。细层的偶数结点与粗层结点重合，奇数结点取粗层三次曲线的中点。遍历只需要细层边界以及参数折点和尺度切换点，混合端点值和导数后仍用 Hermite 三次求交。
+
+此开关同时改变层级倍率和锚点，可能改变混合协方差。Dragon 的旧尺度为 0.0256、0.064、0.16、0.4，二进制尺度为 0.0316、0.0632、0.1264、0.2528。双层默认支撑半径为 3/√2 倍各层相关长度，可用 `multires_kernel_radius_in_ell` 统一指定。保持 `lattice_adaptive_steps` 为 0。
+
+用同一台 CPU 对照两种设置，分别将以下命令的 `--two-level` 和 `--dyadic` 传给基准脚本。每个种子输出一个独立的 32 spp 图像，比较外观时先在线性空间合并种子。
+
+```powershell
+python tools/benchmark_lattice_acceleration.py --cases dragon --modes octree --width 1024 --spp 32 --threads 24 --seeds 41 73 --two-level --output outputs/dragon-legacy
+python tools/benchmark_lattice_acceleration.py --cases dragon --modes octree --width 1024 --spp 32 --threads 24 --seeds 41 73 --dyadic --output outputs/dragon-dyadic
+```
 
 ## 空间遍历与自适应
 

@@ -6,6 +6,7 @@
 #include "media/LatticeCubicGpisMedium.hpp"
 #include "media/LatticeNonstationaryParameters.hpp"
 #include "media/TwoLevelLatticeRayField.hpp"
+#include "math/CubicDowncrossing.hpp"
 #include "media/GridLatticeRayField.hpp"
 #include "primitives/Cube.hpp"
 #include "sampling/IndependentPathSampler.hpp"
@@ -872,6 +873,54 @@ void testParameterFields() {
         close(c[0],0.042,1e-6,"two-level field conditions on the total value");
         close(c[1]/first.width(),-0.51,1e-5,"two-level field conditions on the total axial derivative");
     }
+    // A descending ramp also exercises the anchor at its far end. Its binary
+    // transition is at physical length 0.18, distinct from the old 0.2.
+    const auto descending=loadCovariance(R"({"type":"proc_nonstationary",
+        "cov":{"type":"squared_exponential","sigma":1,"lengthScale":0.5},
+        "ls":{"type":"noise","noise":"front_back","min":0.5,"max":0.18,"start":0,"end":1}})");
+    const TwoLevelLatticeModel dyadic(*descending,.5,TwoLevelLatticeKernel::DefaultRadiusInEll,true);
+    const auto &dk=dyadic.kernel;
+    const double h=dk.spacingForLevel(0);
+    close(h,.045,1e-12,"dyadic anchor uses the physical minimum");
+    require(dk.spacingForLevel(1)==2*h && dk.spacingForLevel(2)==4*h,"nested spacings");
+    require(dyadic.levelPlanes.size()==1,"one interior dyadic transition");
+    const auto &boundary=dyadic.levelPlanes.front();
+    close(boundary.ell,.18,1e-12,"first dyadic transition");
+    close(dyadic.parameters.at(origin,forward,boundary.coordinate,1).ell,boundary.ell,1e-12,"invert length ramp");
+    for (int sign : {1,-1}) {
+        const V o=sign==1 ? origin : reverseOrigin;
+        const V d=double(sign)*forward;
+        const double cut=(boundary.coordinate-o.z())/d.z();
+        TwoLevelLatticeRayField field(dyadic,o,d,711);
+        const auto a=field.piece(cut-1e-8), b=field.piece(cut);
+        require(a.end==cut && b.start==cut,"dyadic traversal splits at octave change");
+        const auto l=field.segment(a), r=field.segment(b);
+        close(l[0]+l[1]+l[2]+l[3],r[0],1e-12,"dyadic value continuity");
+        require(r==TwoLevelLatticeRayField(dyadic,o,d,711).segment(b),"dyadic crease evaluated on correct side");
+    }
+    // Hold ell and sigma constant between levels. Compare independent layer
+    // cubics to the mixed field at knots, midpoints and non-knot probes.
+    const double z=std::log(1.27/1.5)/std::log(1.18/1.5);
+    const V fixed(0,0,z), tangent=V::UnitY();
+    TwoLevelLatticeRayField nested(dyadic,fixed,tangent,711);
+    const auto p=nested.at(0,1);
+    close(p.ell,3*h,1e-12,"equal weights on two adjacent dyadic levels");
+    const LatticeGaussianKernel shape(1,1,.5f,TwoLevelLatticeKernel::DefaultRadiusInEll);
+    LatticeGaussianRay fine(shape,711),coarse(shape,712);
+    for (int i : {0,1,2,3,19,11,12}) {
+        const auto cell=nested.piece(i*h);
+        require(cell.start==i*h && cell.end==(i+1)*h,"dyadic piece uses the fine grid");
+        const auto c=nested.segment(cell), f=fine.segment(i), g=coarse.segment(i/2);
+        for (double u : {0.,.37,1.}) {
+            const double v=((i%2)+u)*.5;
+            const double scale=p.sigma/std::sqrt(2.);
+            close(CubicDowncrossing::value(c,u),scale*(CubicDowncrossing::value(f,u)+
+                  CubicDowncrossing::value(g,v)),1e-11,"dyadic mixed cubic value");
+            close(CubicDowncrossing::slope(c,u),scale*(CubicDowncrossing::slope(f,u)+
+                  .5*CubicDowncrossing::slope(g,v)),1e-11,"dyadic mixed cubic slope");
+        }
+    }
+
     // This ray crosses only amplitude creases, with constant octave weights.
     const V amplitudeOrigin(-1.27,0,0), alongX=V::UnitX();
     TwoLevelLatticeRayField alongRamp(twoLevel,amplitudeOrigin,alongX,711);
@@ -984,6 +1033,17 @@ int main(int argc,char **argv) try {
     try { loadTwoLevel(false,R"("kernel_radius_in_ell":4,)"); }
     catch (const std::exception &) { rejected=true; }
     require(rejected,"two-level mode must explain an incompatible support override");
+    const std::string dyadicOption=R"("lattice_dyadic":true,)";
+    const auto nested=loadTwoLevel(false,dyadicOption), nestedPruned=loadTwoLevel(true,dyadicOption);
+    testVarying(*nested,*nestedPruned);
+    const auto nestedJson=nested->toJson(doc.GetAllocator());
+    require(nestedJson["lattice_dyadic"].GetBool() &&
+            !twoLevelPlain->toJson(doc.GetAllocator()).HasMember("lattice_dyadic"),"opt-in dyadic serialization");
+    rapidjson::StringBuffer nestedBuffer;
+    rapidjson::Writer<rapidjson::StringBuffer> nestedWriter(nestedBuffer);
+    nestedJson.Accept(nestedWriter);
+    const auto nestedRestored=loadJson(nestedBuffer.GetString());
+    testVarying(*nestedRestored,*nestedPruned);
     const auto shortKernel=loadTwoLevel(false,R"("multires_kernel_radius_in_ell":1.5,)");
     const auto description=shortKernel->toJson(doc.GetAllocator());
     require(description["multires_kernel_radius_in_ell"].GetFloat()==1.5f,"serialize custom octave radius");
@@ -1005,6 +1065,9 @@ int main(int argc,char **argv) try {
         catch (const std::exception &) { return true; }
         return false;
     };
+    require(radiusRejected(true,dyadicOption),"dyadic option requires a two-level lattice");
+    require(radiusRejected(false,R"("lattice_multiresolution":true,)"+dyadicOption),
+            "dyadic option requires procedural covariance");
     require(radiusRejected(true,R"("multires_kernel_radius_in_ell":1.5,)"),"reject an unused single-level override");
     require(radiusRejected(false,R"("lattice_multiresolution":true,"multires_kernel_radius_in_ell":1.5,)"),
             "reject an unused stationary override");

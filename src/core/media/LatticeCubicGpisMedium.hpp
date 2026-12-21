@@ -21,7 +21,7 @@ class LatticeCubicGpisMedium final : public ClassicGlobalMedium {
     float _nodeSigma=0.f, _bandSigma=3.f;
     std::unique_ptr<LatticeAcceleration> _acceleration;
     bool _inheritFullGradient=false;
-    bool _multiResolution=false;
+    bool _multiResolution=false, _dyadic=false;
     std::unique_ptr<LatticeGaussianKernel> _kernel;
     std::unique_ptr<VaryingLatticeModel> _varying;
     std::unique_ptr<TwoLevelLatticeModel> _twoLevel;

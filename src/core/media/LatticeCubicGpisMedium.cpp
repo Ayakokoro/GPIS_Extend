@@ -352,6 +352,9 @@ void LatticeCubicGpisMedium::fromJson(JsonPtr value, const Scene &scene) {
     value.getField("lattice_spacing_in_ell",_spacingInEll);
     value.getField("kernel_radius_in_ell",_radiusInEll);
     value.getField("lattice_multiresolution",_multiResolution);
+    value.getField("lattice_dyadic",_dyadic);
+    if (_dyadic && (!_multiResolution || !dynamic_cast<const ProceduralNonstationaryCovariance *>(_covariance.get())))
+        value.parseError("lattice_dyadic requires lattice_multiresolution and proc_nonstationary covariance");
     if (_multiResolution && _radiusInEll!=3.0f)
         value.parseError("use multires_kernel_radius_in_ell for a custom two-level support radius");
     _multiresRadiusInEll.reset();
@@ -396,6 +399,7 @@ rapidjson::Value LatticeCubicGpisMedium::toJson(Allocator &allocator) const {
     value.AddMember("lattice_spacing_in_ell",_spacingInEll,allocator);
     if (_multiResolution) value.AddMember("lattice_multiresolution",true,allocator);
     else value.AddMember("kernel_radius_in_ell",_radiusInEll,allocator);
+    if (_dyadic) value.AddMember("lattice_dyadic",true,allocator);
     if (_multiresRadiusInEll) value.AddMember("multires_kernel_radius_in_ell",*_multiresRadiusInEll,allocator);
     value.AddMember("step_size",_entryStepSize,allocator);
     value.AddMember("geometry_pruning",_prune,allocator);
@@ -423,7 +427,7 @@ void LatticeCubicGpisMedium::prepareForRender() {
     _twoLevel.reset();
     if (varying && _multiResolution)
         _twoLevel=std::make_unique<TwoLevelLatticeModel>(*varying,_spacingInEll,
-            _multiresRadiusInEll.value_or(TwoLevelLatticeKernel::DefaultRadiusInEll));
+            _multiresRadiusInEll.value_or(TwoLevelLatticeKernel::DefaultRadiusInEll),_dyadic);
     else if (varying) _varying=std::make_unique<VaryingLatticeModel>(*varying,_spacingInEll,_radiusInEll);
     const auto *params=_varying ? &_varying->parameters : _twoLevel ? &_twoLevel->parameters : nullptr;
     if (tabulated || (params && params->minSigma==0.)) {
