@@ -11,6 +11,10 @@ class TwoLevelLatticeKernel {
     double _baseEll, _maxEll, _maxSigma, _maxSigmaSlope, _maxEllSlope;
     LatticeGaussianKernel _shape;
 
+    double levelEll(int level) const {
+        return dyadic ? std::ldexp(_baseEll,level) : _baseEll*std::pow(Base,level);
+    }
+
     struct Coordinate { int cell; double u; };
     Coordinate coordinate(double t,double ell) const {
         const double h=ell*_shape.spacing;
@@ -26,10 +30,10 @@ class TwoLevelLatticeKernel {
     double controlBound(double valueBound,double slopeBound) const {
         // Both endpoint jets are in the same octave pair. A piece is at
         // most h = spacingFraction*lowEll long. The derivative of the two
-        // normalized weights has L1 norm <= sqrt(8)/((Base-1)*lowEll).
+        // normalized weights has L1 norm <= sqrt(8)/((ratio-1)*lowEll).
         constexpr double root2=1.4142135623730951;
         const double slopeTimesEll=root2*_maxSigmaSlope*_maxEll*valueBound
-            +_maxSigma*(2*root2/(Base-1)*_maxEllSlope*valueBound+root2*slopeBound);
+            +_maxSigma*(2*root2/(levelRatio()-1)*_maxEllSlope*valueBound+root2*slopeBound);
         return (1.+2e-6)*(root2*_maxSigma*valueBound+_shape.spacing*slopeTimesEll/3.);
     }
 public:
@@ -40,14 +44,16 @@ public:
         double lowEll,highEll,lowWeight,highWeight,lowDerivative,highDerivative;
         bool atBoundary;
     };
+    const bool dyadic;
     const double spacing;
+    double levelRatio() const { return dyadic ? 2. : Base; }
 
     TwoLevelLatticeKernel(double baseEll,double minEll,double maxEll,double maxSigma,
                           double maxSigmaSlope,double maxEllSlope,double spacingInEll=.5,
-                          float radiusInEll=DefaultRadiusInEll)
+                          float radiusInEll=DefaultRadiusInEll,bool useDyadic=false)
     : _baseEll(baseEll),_maxEll(maxEll),_maxSigma(maxSigma),_maxSigmaSlope(maxSigmaSlope),
       _maxEllSlope(maxEllSlope),_shape(1.f,1.f,float(spacingInEll),radiusInEll),
-      spacing(minEll/Base*_shape.spacing) {
+      dyadic(useDyadic),spacing((useDyadic ? baseEll : minEll/Base)*_shape.spacing) {
         if (!(baseEll>0 && minEll>0 && minEll<=maxEll && maxSigma>=0 &&
               maxSigmaSlope>=0 && maxEllSlope>=0 && std::isfinite(baseEll) &&
               std::isfinite(maxEll) && std::isfinite(maxSigma) && std::isfinite(maxSigmaSlope) &&
@@ -55,18 +61,18 @@ public:
             throw std::invalid_argument("invalid two-level lattice covariance bounds");
     }
 
-    double spacingForLevel(int level) const { return _shape.spacing*(_baseEll*std::pow(Base,level)); }
+    double spacingForLevel(int level) const { return _shape.spacing*levelEll(level); }
 
     // At an octave boundary choose the derivative on the requested side of ell.
     Blend blend(double ell,int side=0) const {
-        const double level=std::log(ell/_baseEll)/std::log(Base);
+        const double level=dyadic ? std::log2(ell/_baseEll) : std::log(ell/_baseEll)/std::log(Base);
         if (!(std::isfinite(level) && std::abs(level)<std::numeric_limits<int>::max()-2.))
             throw std::runtime_error("invalid two-level lattice scale");
         const double closest=std::round(level);
         const double tolerance=16*std::numeric_limits<double>::epsilon()*std::max(1.,std::abs(level));
         const bool atBoundary=std::abs(level-closest)<=tolerance;
         const int low=atBoundary ? int(closest)-(side<0) : int(std::floor(level));
-        const double lo=_baseEll*std::pow(Base,low),hi=_baseEll*std::pow(Base,low+1);
+        const double lo=levelEll(low),hi=levelEll(low+1);
         const double f=std::clamp((ell-lo)/(hi-lo),0.,1.),g=1.-f;
         const double norm=std::sqrt(g*g+f*f),scale=1./((hi-lo)*norm*norm*norm);
         return {low,lo,hi,g/norm,f/norm,-f*scale,g*scale,atBoundary};
@@ -107,8 +113,7 @@ class TwoLevelLatticeRay {
         return _layers.back();
     }
     struct Jet { double value,slope; };
-    Jet evaluateLayer(int level,double ell,double t) const {
-        const auto c=_kernel.coordinate(t,ell);
+    Jet evaluateLayer(int level,double ell,TwoLevelLatticeKernel::Coordinate c) const {
         Layer &l=layer(level);
         const double spacing=ell*_kernel._shape.spacing;
         if (l.cell!=c.cell) {
@@ -133,7 +138,17 @@ public:
     EndpointJet endpoint(double t,const LatticeNoiseParameters &p,int side) const {
         const auto b=_kernel.blend(p.ell,(p.ellSlope>0 ? side : p.ellSlope<0 ? -side : 0));
         if (p.sigma==0 && p.sigmaSlope==0) return {0.,0.,b.atBoundary && p.ellSlope!=0.};
-        const auto lo=evaluateLayer(b.level,b.lowEll,t),hi=evaluateLayer(b.level+1,b.highEll,t);
+        const auto fine=_kernel.coordinate(t,b.lowEll);
+        auto coarse=fine;
+        if (_kernel.dyadic && fine.u==0. && fine.cell>=0) {
+            // Even fine knots are coarse knots, odd ones are exact midpoints.
+            coarse={fine.cell/2,(fine.cell&1) ? .5 : 0.};
+        } else {
+            // Parameter creases can cut a dyadic cell at an arbitrary phase.
+            coarse=_kernel.coordinate(t,b.highEll);
+        }
+        const auto lo=evaluateLayer(b.level,b.lowEll,fine);
+        const auto hi=evaluateLayer(b.level+1,b.highEll,coarse);
         const double unit=b.lowWeight*lo.value+b.highWeight*hi.value;
         const double width=b.lowDerivative*lo.value+b.highDerivative*hi.value;
         return {p.sigma*unit,p.sigmaSlope*unit+p.sigma*(p.ellSlope*width+
@@ -159,8 +174,8 @@ public:
     void transverse(double t,const LatticeNoiseParameters &p,double &responseSigma,
                     double &responseEll,double &sd) const {
         const auto b=_kernel.blend(p.ell,(p.ellSlope>0)-(p.ellSlope<0));
-        const double lo=evaluateLayer(b.level,b.lowEll,t).value;
-        const double hi=evaluateLayer(b.level+1,b.highEll,t).value;
+        const double lo=evaluateLayer(b.level,b.lowEll,_kernel.coordinate(t,b.lowEll)).value;
+        const double hi=evaluateLayer(b.level+1,b.highEll,_kernel.coordinate(t,b.highEll)).value;
         responseSigma=b.lowWeight*lo+b.highWeight*hi;
         responseEll=p.sigma*(b.lowDerivative*lo+b.highDerivative*hi);
         const auto &shape=_kernel._shape;
@@ -193,7 +208,7 @@ public:
         std::array<double,2> a,d,vd;
         std::array<Jet,2> old;
         for (int i=0;i<2;++i) {
-            old[i]=evaluateLayer(blend.level+i,ell[i],0.);
+            old[i]=evaluateLayer(blend.level+i,ell[i],{0,0.});
             a[i]=p.sigma*w[i];
             d[i]=p.sigmaSlope*w[i]+p.sigma*p.ellSlope*dw[i];
             vd[i]=shape.originSlopeVariance()/(ell[i]*ell[i]);

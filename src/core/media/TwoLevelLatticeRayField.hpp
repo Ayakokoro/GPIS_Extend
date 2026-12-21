@@ -28,11 +28,12 @@ struct TwoLevelLatticeModel {
     std::vector<LatticeNonstationaryParameters::WidthPlane> levelPlanes;
 
     TwoLevelLatticeModel(const ProceduralNonstationaryCovariance &cov,double spacing,
-                         float radiusInEll=TwoLevelLatticeKernel::DefaultRadiusInEll)
+                         float radiusInEll=TwoLevelLatticeKernel::DefaultRadiusInEll,bool dyadic=false)
     : parameters(cov),
-      kernel(parameters.baseEll(),parameters.minEll,parameters.maxEll,parameters.maxSigma,
-             parameters.maxSigmaGradient,parameters.maxEllGradient,spacing,radiusInEll),
-      levelPlanes(parameters.levelPlanes(TwoLevelLatticeKernel::Base)) {}
+      kernel(dyadic ? parameters.shortestEll() : parameters.baseEll(),
+             parameters.minEll,parameters.maxEll,parameters.maxSigma,
+             parameters.maxSigmaGradient,parameters.maxEllGradient,spacing,radiusInEll,dyadic),
+      levelPlanes(parameters.levelPlanes(kernel.levelRatio(),dyadic)) {}
 };
 
 class TwoLevelLatticeRayField {
@@ -85,9 +86,13 @@ public:
         const auto p=at(t,1);
         const auto blend=_model.kernel.blend(p.ell,(p.ellSlope>0)-(p.ellSlope<0));
         auto interval=LatticeNoisePiece::containing(t,_model.kernel.spacingForLevel(blend.level));
-        const auto coarse=LatticeNoisePiece::containing(t,_model.kernel.spacingForLevel(blend.level+1));
-        interval.start=std::max(interval.start,coarse.start);
-        interval.end=std::min(interval.end,coarse.end);
+        // Both layers start at the flight origin. With 2:1 spacing every
+        // coarse boundary is already a fine boundary, including after jumps.
+        if (!_model.kernel.dyadic) {
+            const auto coarse=LatticeNoisePiece::containing(t,_model.kernel.spacingForLevel(blend.level+1));
+            interval.start=std::max(interval.start,coarse.start);
+            interval.end=std::min(interval.end,coarse.end);
+        }
         for (const auto &cut : _cuts) {
             if (cut.distance>=interval.end) break;
             if (cut.distance>t) { interval.end=cut.distance; break; }

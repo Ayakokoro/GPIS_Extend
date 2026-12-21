@@ -1370,19 +1370,21 @@ void GridNonstationaryCovariance::fromJson(JsonPtr value, const Scene& scene) {
     value.getField("vol_ls_scale", _volLsScale);}
 
 rapidjson::Value GridNonstationaryCovariance::toJson(Allocator& allocator) const {
+    // JsonUtils formats scalar floats with six decimal places. Rounding a
+    // grid multiplier can move an entire plateau across the branch threshold.
     return JsonObject{ NonstationaryCovariance::toJson(allocator), allocator,
                        "type", "grid_nonstationary",
                        "cov", *_stationaryCov,
                        "multiResolutionGrid", _multiResolutionGrid,
                        "variance", *_variance,
-                       "offset", _offset,
-                       "scale", _scale,
+                       "offset", double(_offset),
+                       "scale", double(_scale),
                        "surf_vol_amp_separate", _surfVolAmpSeparate,
-                       "surf_vol_amp_thresh", _surfVolAmpThresh,
-                       "surf_amp_scale", _surfAmpScale,
-                       "vol_amp_scale", _volAmpScale,
-                       "surf_ls_scale", _surfLsScale,
-                       "vol_ls_scale", _volLsScale
+                       "surf_vol_amp_thresh", double(_surfVolAmpThresh),
+                       "surf_amp_scale", double(_surfAmpScale),
+                       "vol_amp_scale", double(_volAmpScale),
+                       "surf_ls_scale", double(_surfLsScale),
+                       "vol_ls_scale", double(_volLsScale)
     };
 }
 

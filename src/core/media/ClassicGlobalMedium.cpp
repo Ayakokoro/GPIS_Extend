@@ -2,6 +2,11 @@
 #include "bsdfs/Fresnel.hpp"
 #include "math/GPFunctions.hpp"
 #include "GpisSdfGrid.hpp"
+#if OPENVDB_AVAILABLE
+#include "GpisSdfCubicRay.hpp"
+#include "math/ClassicGlobalGridKernel.hpp"
+#include "math/conditional/transport/MajorantOpticalDepth.h"
+#endif
 #include "io/JsonObject.hpp"
 #include "io/Scene.hpp"
 #include "phasefunctions/ObservedNormalScattering.hpp"
@@ -11,6 +16,56 @@
 #include <stdexcept>
 
 namespace Tungsten {
+
+// The pointwise cutoff defines the transport approximation. The optional
+// octree only rejects segments whose entire interpolant fails that test.
+struct ClassicTracking {
+    enum class Band { None, Exterior, TwoSided };
+    Band mode=Band::None;
+    bool octree=false;
+    int leaf=1;
+    double width=3.0;
+    double sigmaFloor=0.0;
+#if OPENVDB_AVAILABLE
+    std::unique_ptr<ClassicGlobal::GridKernel> grid;
+    LatticeBandIndex band;
+#endif
+
+    bool outside(double u) const {
+        return mode!=Band::None && (u>width || (mode==Band::TwoSided && u < -width));
+    }
+    double cutoff() const {
+        return mode==Band::None ? 0.0 : mode==Band::Exterior ? width : -width;
+    }
+    void parse(JsonPtr value) {
+        value.getField("tracking_octree",octree);
+        value.getField("tracking_leaf_size",leaf);
+        value.getField("tracking_band_sigma",width);
+        value.getField("grid_sigma_floor",sigmaFloor);
+        std::string name=octree ? "exterior" : "none";
+        value.getField("tracking_band_mode",name);
+        if (name=="exterior") mode=Band::Exterior;
+        else if (name=="two_sided") mode=Band::TwoSided;
+        else if (name=="none") mode=Band::None;
+        else value.parseError("classic_global: tracking_band_mode must be none, exterior or two_sided");
+        if (octree && mode==Band::None)
+            value.parseError("classic_global: tracking_octree requires an exterior or two_sided band");
+        if (leaf!=1 && leaf!=2 && leaf!=4 && leaf!=8)
+            value.parseError("classic_global: tracking_leaf_size must be 1, 2, 4 or 8");
+        if (!(width>0.0) || !std::isfinite(width))
+            value.parseError("classic_global: tracking_band_sigma must be finite and positive");
+        if (!(sigmaFloor>=0.0) || !std::isfinite(sigmaFloor))
+            value.parseError("classic_global: grid_sigma_floor must be finite and nonnegative");
+    }
+    void save(JsonObject &result) const {
+        if (octree) result.add("tracking_octree",true);
+        if (mode!=Band::None)
+            result.add("tracking_band_mode",std::string(mode==Band::Exterior?"exterior":"two_sided"));
+        if (width!=3.0) result.add("tracking_band_sigma",width);
+        if (leaf!=1) result.add("tracking_leaf_size",leaf);
+        if (sigmaFloor!=0.0) result.add("grid_sigma_floor",sigmaFloor);
+    }
+};
 namespace {
 Eigen::Vector3d eigen(const Vec3d &v) { return Eigen::Vector3d(v.x(), v.y(), v.z()); }
 Vec3d vec(const Eigen::Vector3d &v) { return Vec3d(v.x(), v.y(), v.z()); }
@@ -53,7 +108,7 @@ public:
 }
 
 ClassicGlobalMedium::ClassicGlobalMedium()
-    : _materialType("conductor"), _mirrorAlbedo(1.0),
+    : _classicTracking(std::make_unique<ClassicTracking>()), _materialType("conductor"), _mirrorAlbedo(1.0),
       _eta(0.2, 0.9, 1.1), _k(3.9, 2.5, 2.2), _forceUnitFresnel(false),
       _sigma(0.0), _lipschitz(0.0), _gradientBound(0.0), _trackingStep(0.0),
       _configuredLipschitz(-1.0), _configuredGradientBound(-1.0)
@@ -86,7 +141,20 @@ void ClassicGlobalMedium::fromJson(JsonPtr value, const Scene &scene)
             grid.parseError("classic_global reads an existing SDF; set request_sdf=false and integration_method=raymarching (no auxiliary grid baking)");
     }
     _mean = scene.fetchMeanFunction(mean);
-    _covariance = scene.fetchCovarianceFunction(gp.getRequiredMember("covariance"));
+    const auto covariance = gp.getRequiredMember("covariance");
+    _covariance = scene.fetchCovarianceFunction(covariance);
+    std::string mediumType="classic_global";
+    value.getField("type",mediumType);
+    // Other GP media share the parameter parser but implement their own tracking.
+    _classicTracking=std::make_unique<ClassicTracking>();
+    if (mediumType=="classic_global") {
+        _classicTracking->parse(value);
+        if (dynamic_cast<const GridNonstationaryCovariance *>(_covariance.get())) {
+            if ((!covariance["grid"] && !covariance["variance"]) || covariance["aniso"] || covariance["ansio"])
+                covariance.parseError("classic_global requires isotropic grid_nonstationary with a variance grid");
+        } else if (value["grid_sigma_floor"])
+            value.parseError("classic_global: grid_sigma_floor requires grid_nonstationary");
+    }
     if (auto material = value["material"]) {
         material.getField("type", _materialType);
         if (_materialType == "mirror" || _materialType == "lambert" || _materialType == "conductor") {
@@ -130,6 +198,7 @@ rapidjson::Value ClassicGlobalMedium::toJson(Allocator &allocator) const
         "gaussian_process", JsonObject{allocator, "type", "standard", "mean", *_mean, "covariance", *_covariance},
         "material", rapidjson::Value(material),
         "tracking_step", _trackingStep, "max_bounces", _maxBounce};
+    _classicTracking->save(result);
     if (_configuredLipschitz >= 0.0) result.add("sdf_lipschitz", _configuredLipschitz);
     if (_configuredGradientBound >= 0.0) result.add("gradient_bound", _configuredGradientBound);
     return result;
@@ -145,12 +214,20 @@ void ClassicGlobalMedium::prepareForRender()
 {
     _nonstationary.reset();
     _ndf.reset();
-    if (auto procedural = dynamic_cast<ProceduralNonstationaryCovariance *>(_covariance.get())) {
+    auto &tracking=*_classicTracking;
+#if OPENVDB_AVAILABLE
+    tracking.grid.reset();
+    tracking.band=LatticeBandIndex{};
+#endif
+    const auto *tabulated=dynamic_cast<const GridNonstationaryCovariance *>(_covariance.get());
+    if (tabulated) {
+        _sigma=0.0; // The grid tracker computes cell-local rates, including vacuum cells.
+    } else if (auto procedural = dynamic_cast<ProceduralNonstationaryCovariance *>(_covariance.get())) {
         _nonstationary = std::make_unique<ClassicGlobal::NonstationaryKernel>(*procedural);
         _sigma = _nonstationary->minimumSigma();
     } else {
         if (!_covariance->isStationaryKernel())
-            throw std::runtime_error("classic_global requires a stationary differentiable covariance or proc_nonstationary cov/var/ls");
+            throw std::runtime_error("classic_global requires a stationary, proc_nonstationary or grid_nonstationary covariance");
         const Vec3d zero(0.0);
         const double variance = (*_covariance)(Derivative::None, Derivative::None, zero, zero, zero, zero);
         if (!(variance > 0.0) || !std::isfinite(variance))
@@ -165,6 +242,31 @@ void ClassicGlobalMedium::prepareForRender()
         _ndf = std::make_unique<ClassicGlobal::GaussianNdf>(c);
     }
     prepareMeanForRender();
+    if ((tabulated || tracking.octree) && !_sdfGrid)
+        throw std::runtime_error("classic_global: grid_nonstationary and tracking_octree require a trilinear OpenVDB SDF");
+#if OPENVDB_AVAILABLE
+    if (tabulated) {
+        tracking.grid=std::make_unique<ClassicGlobal::GridKernel>(*tabulated,*_sdfGrid,tracking.sigmaFloor);
+        _sigma=tracking.grid->minimumSigma();
+    }
+    if (tracking.octree) {
+        _sdfGrid->buildMacrocells(8,true);
+        LatticeBandIndex::Amplitude maximum;
+        double sigma=_sigma;
+        if (tracking.grid) {
+            sigma=tracking.grid->maximumSigma();
+            maximum=[this](const Eigen::Vector3d &lo,const Eigen::Vector3d &hi) {
+                return _classicTracking->grid->sigmaInBox(lo,hi);
+            };
+        } else if (_nonstationary) {
+            sigma=_nonstationary->maximumSigma();
+            maximum=[this](const Eigen::Vector3d &lo,const Eigen::Vector3d &hi) {
+                return _nonstationary->maximumSigmaInBall(vec(0.5*(lo+hi)),0.5*(hi-lo).norm());
+            };
+        }
+        tracking.band.build(*_sdfGrid,sigma,tracking.leaf,maximum,tracking.width);
+    }
+#endif
 }
 
 void ClassicGlobalMedium::prepareMeanForRender()
@@ -223,16 +325,26 @@ Vec3d ClassicGlobalMedium::meanGradient(const Vec3d &p) const
 double ClassicGlobalMedium::extinction(const Vec3d &p, const Vec3d &travelDirection) const
 {
     const Eigen::Vector3d w = eigen(travelDirection).normalized();
-    if (_nonstationary) {
+    if (!_ndf) {
         const auto s = pointStatistics(p);
+        if (s.sigma==0.0 || _classicTracking->outside(s.normalizedMean)) return 0.0;
         return ClassicGlobal::density(s.normalizedMean,1.0)*ClassicGlobal::negativePartMean(
             w.dot(s.gradientMean),std::sqrt(w.dot(s.gradientCovariance*w)));
     }
-    return ClassicGlobal::density(meanValue(p), _sigma)*ndf().projectedArea(eigen(meanGradient(p)), w);
+    const double mean=meanValue(p);
+    if (_classicTracking->outside(mean/_sigma)) return 0.0;
+    return ClassicGlobal::density(mean, _sigma)*ndf().projectedArea(eigen(meanGradient(p)), w);
 }
 
 ClassicGlobal::PointStatistics ClassicGlobalMedium::pointStatistics(const Vec3d &p) const
 {
+#if OPENVDB_AVAILABLE
+    if (_classicTracking->grid) {
+        Vec3d g;
+        const double m=_sdfGrid->evaluate(p,&g);
+        return _classicTracking->grid->statistics(p,m,eigen(g));
+    }
+#endif
     const double mean = meanValue(p);
     const Eigen::Vector3d gradient = eigen(meanGradient(p));
     if (_nonstationary) return _nonstationary->statistics(p,mean,gradient);
@@ -241,16 +353,18 @@ ClassicGlobal::PointStatistics ClassicGlobalMedium::pointStatistics(const Vec3d 
 
 double ClassicGlobalMedium::phasePdf(const Vec3d &p, const Eigen::Vector3d &wi, const Eigen::Vector3d &wo) const
 {
-    if (!_nonstationary) return ndf().phasePdf(eigen(meanGradient(p)),wi,wo);
+    if (_ndf) return ndf().phasePdf(eigen(meanGradient(p)),wi,wo);
     const auto s = pointStatistics(p);
+    if (s.sigma==0.0) return 0.0;
     return ClassicGlobal::GaussianNdf(s.gradientCovariance).phasePdf(s.gradientMean,wi,wo);
 }
 
 Eigen::Vector3d ClassicGlobalMedium::sampleVisibleNormal(const Vec3d &p, const Eigen::Vector3d &w,
                                                        PathSampleGenerator &sampler) const
 {
-    if (!_nonstationary) return ndf().sampleVisibleNormal(eigen(meanGradient(p)),w,sampler);
+    if (_ndf) return ndf().sampleVisibleNormal(eigen(meanGradient(p)),w,sampler);
     const auto s = pointStatistics(p);
+    if (s.sigma==0.0) throw std::runtime_error("classic_global: no visible normal in vacuum");
     return ClassicGlobal::GaussianNdf(s.gradientCovariance).sampleVisibleNormal(s.gradientMean,w,sampler);
 }
 
@@ -278,6 +392,10 @@ double ClassicGlobalMedium::track(PathSampleGenerator &sampler, const Ray &ray,
     // A recovered boundary exit can lie inside the geometry epsilon. It must
     // still update the current medium, but contains no sampleable flight.
     if (farT <= nearT) return 1.0;
+#if OPENVDB_AVAILABLE
+    if (_classicTracking->grid || (_sdfGrid && _classicTracking->mode!=ClassicTracking::Band::None))
+        return trackGrid(sampler,ray,sampleCollision,eventT);
+#endif
     const Eigen::Vector3d w = eigen(direction)/speed;
     const double areaBound = _nonstationary ? 0.0 : ClassicGlobal::negativePartMean(-_gradientBound,
                               std::sqrt(w.dot(_ndf->covariance()*w)));
@@ -326,6 +444,111 @@ double ClassicGlobalMedium::track(PathSampleGenerator &sampler, const Ray &ray,
     }
     return weight;
 }
+
+
+#if OPENVDB_AVAILABLE
+// Traverse clamped SDF cells in ray parameter t. The directional mean inside
+// a cell is an exact cubic. Its Bernstein coefficients bound both the value
+// and the most negative slope, even if both segment endpoints lie outside.
+double ClassicGlobalMedium::trackGrid(PathSampleGenerator &sampler,const Ray &ray,
+                                      bool collision,double &eventT) const
+{
+    const auto &tracking=*_classicTracking;
+    const Eigen::Vector3d origin=eigen(Vec3d(ray.pos())),direction=eigen(Vec3d(ray.dir()));
+    const double speed=direction.norm(),limit=ray.farT();
+    const Eigen::Vector3d w=direction/speed;
+    const double deviation=_ndf ? std::sqrt(w.dot(_ndf->covariance()*w)) : 0.0;
+    const double cutoff=tracking.cutoff();
+    GpisSdfCubicRay geometry(*_sdfGrid,origin,direction);
+    ConditionalGpis::Random rng(sampler);
+    ConditionalGpis::MajorantOpticalDepth clock;
+    double weight=1.0;
+    for (double begin=ray.nearT();begin<limit;) {
+        if (tracking.octree) {
+            double next=geometry.skipBand(begin,limit,tracking.band,false);
+            if (next==begin && cutoff<0)
+                next=geometry.skipBand(begin,limit,tracking.band,true);
+            if (next>begin) { begin=next; continue; }
+        }
+        double end=std::min(limit,geometry.cellEnd(begin));
+        if (_trackingStep>0.0) end=std::min(end,begin+_trackingStep/speed);
+        const auto cell=geometry.cellIndices(begin);
+        std::array<double,4> c;
+        double maximum=0.0;
+        for (int depth=0;;++depth) {
+            if (!(end>begin)) throw std::runtime_error("classic_global: grid interval cannot advance");
+            geometry.polynomial(begin,end,c);
+            const double length=(end-begin)*speed;
+            const double b0=c[0], b1=b0+c[1]/3.0, b2=b0+(2.0*c[1]+c[2])/3.0;
+            const double b3=((c[3]+c[2])+c[1])+c[0];
+            const double pad=1e-12*_sdfGrid->magnitudeBound;
+            const double low=std::min({b0,b1,b2,b3})-pad;
+            const double high=std::max({b0,b1,b2,b3})+pad;
+            // Only the downcrossing rate is needed. Bound -w.grad(mu)
+            // directly, using the three quadratic derivative controls.
+            const double descent=std::max({0.0,-c[1],-c[1]-c[2],-c[1]-2*c[2]-3*c[3]})/length
+                +1.e-10*_gradientBound;
+            const double middle=begin+0.5*(end-begin);
+            const Vec3d center=vec(origin+middle*direction);
+            if (tracking.grid) {
+                maximum=tracking.grid->majorant(center,length*.5,low,high,descent,cutoff,cell);
+            } else {
+                const double sigma=_nonstationary ? _nonstationary->maximumSigmaInBall(center,length*.5) : _sigma;
+                if (low>tracking.width*sigma || (cutoff<0 && high < -tracking.width*sigma)) {
+                    maximum=0.0;
+                } else if (_nonstationary) {
+                    maximum=_nonstationary->majorant(center,length*.5,low,high,descent);
+                } else {
+                    const double lower=cutoff<0 ? std::max(low,cutoff*_sigma) : low;
+                    maximum=ClassicGlobal::density(lower,_sigma)*ClassicGlobal::negativePartMean(-descent,deviation)*(1.+1.e-5);
+                }
+            }
+            if (!(maximum>=0.0)) throw std::runtime_error("classic_global: invalid cell majorant");
+            // Refine loose rate bounds near a narrow shell or a vacuum
+            // boundary. Never replace a bound by a capped sampling rate.
+            if (std::isfinite(maximum*speed) && (maximum*length<=8.0 || depth>=8 || middle==begin || middle==end))
+                break;
+            if (depth>=48 || middle==begin || middle==end)
+                throw std::runtime_error("classic_global: singular grid rate; use a positive grid_sigma_floor");
+            end=middle;
+        }
+        double candidate,offset=0.0;
+        while (clock.advanceFromOffset(rng,maximum*speed,begin,end,offset,candidate)) {
+            const double u=offset/(end-begin);
+            const double mean=((c[3]*u+c[2])*u+c[1])*u+c[0];
+            const double slope=((3.0*c[3]*u+2.0*c[2])*u+c[1])/((end-begin)*speed);
+            const Vec3d p=vec(origin+candidate*direction);
+            double hazard=0.0;
+            if (_ndf) {
+                if (!tracking.outside(mean/_sigma))
+                    hazard=ClassicGlobal::density(mean,_sigma)*ClassicGlobal::negativePartMean(slope,deviation);
+            } else {
+                // The projected area uses only the directional derivative.
+                // The phase function evaluates the full gradient on collision.
+                const auto stats=tracking.grid ? tracking.grid->statistics(p,mean,slope*w,cell)
+                                               : _nonstationary->statistics(p,mean,slope*w);
+                if (stats.sigma>0.0 && !tracking.outside(stats.normalizedMean))
+                    hazard=ClassicGlobal::density(stats.normalizedMean,1.0)*ClassicGlobal::negativePartMean(
+                        w.dot(stats.gradientMean),std::sqrt(w.dot(stats.gradientCovariance*w)));
+            }
+            if (!(hazard>=0.0) || hazard>maximum*(1.0+1.e-10))
+                throw std::runtime_error("classic_global: grid extinction exceeds its majorant");
+            const double acceptance=std::min(1.0,hazard/maximum);
+            if (collision) {
+                if (rng.openUniform01()<acceptance) { eventT=candidate; return 1.0; }
+            } else {
+                weight*=1.0-acceptance;
+                if (weight<0.1) {
+                    if (rng.openUniform01()>=weight/0.1) return 0.0;
+                    weight=0.1;
+                }
+            }
+        }
+        begin=end;
+    }
+    return weight;
+}
+#endif
 
 bool ClassicGlobalMedium::sampleDistanceEvent(PathSampleGenerator &sampler, const Ray &ray,
                                          MediumState &state, MediumSample &sample) const

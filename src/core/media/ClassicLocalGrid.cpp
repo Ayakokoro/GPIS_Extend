@@ -21,6 +21,9 @@ namespace Tungsten {
 void ClassicLocalField::fromJson(JsonPtr field,const Scene &scene,bool allowAlphaGrid) {
     file=scene.fetchResource(field.getRequiredMember("file"));
     field.getField("sdf_grid",sdfName); field.getField("density_grid",densityName);
+    valueScale=1.0;
+    if (field.getField("value_scale",valueScale) && (!(valueScale>0) || !std::isfinite(valueScale)))
+        field.parseError("classic_local: field.value_scale must be finite and positive");
     field.getField("transform",transform); field.getField("macrocell_size",macrocellSize);
     if (field.getField("macrocell_resolution",macrocellResolution)) {
         if (field["macrocell_size"] || macrocellResolution<=0)
@@ -37,13 +40,14 @@ void ClassicLocalField::fromJson(JsonPtr field,const Scene &scene,bool allowAlph
 rapidjson::Value ClassicLocalField::toJson(rapidjson::Document::AllocatorType &allocator) const {
     JsonObject result{allocator,"file",*file,"sdf_grid",sdfName,"density_grid",densityName,"transform",transform};
     if (!alphaName.empty()) result.add("alpha_grid",alphaName);
+    if (valueScale!=1.0) result.add("value_scale",valueScale);
     if (macrocellResolution) result.add("macrocell_resolution",macrocellResolution);
     else result.add("macrocell_size",macrocellSize);
     return result;
 }
 std::unique_ptr<ClassicLocalGrid> ClassicLocalField::load() const {
     return std::make_unique<ClassicLocalGrid>(file->absolute().asString(),sdfName,densityName,transform,
-                                              macrocellSize,macrocellResolution,alphaName);
+                                              macrocellSize,macrocellResolution,alphaName,valueScale);
 }
 #if TUNGSTEN_NANOVDB_AVAILABLE
 namespace {
@@ -158,6 +162,7 @@ struct GridView {
 
 struct ClassicLocalGrid::Impl {
     GridView sdf, density;
+    const double valueScale;
     std::unique_ptr<GridView> alpha;
     V width;
     Eigen::Vector3i first, last, dimensions;
@@ -167,14 +172,16 @@ struct ClassicLocalGrid::Impl {
         const V q=sdf.worldToIndex*world+sdf.translation;
         if ((q.array()<sdf.minimum.cast<double>().array()).any() ||
             (q.array()>(sdf.maximum.cast<double>().array()+1)).any()) return 0;
-        return density.sample(world,nullptr,supportOnly);
+        return density.sample(world,nullptr,supportOnly)/valueScale;
     }
     double face(int axis, int index) const {
         return index==dimensions[axis] ? double(last[axis]) : first[axis]+index*width[axis];
     }
     Impl(const std::string &file, const std::string &sdfName, const std::string &densityName,
-         const M &worldToField, const V &offset, int size, int resolution,const std::string &alphaName)
-        : sdf(file,sdfName,worldToField,offset), density(file,densityName,worldToField,offset) {
+         const M &worldToField, const V &offset, int size, int resolution,const std::string &alphaName,
+         double scale)
+        : sdf(file,sdfName,worldToField,offset), density(file,densityName,worldToField,offset),
+          valueScale(scale) {
         if (density.background!=0) throw std::runtime_error("classic_local: density background must be zero");
         if (!alphaName.empty()) {
             alpha=std::make_unique<GridView>(file,alphaName,worldToField,offset,true);
@@ -213,13 +220,14 @@ struct ClassicLocalGrid::Impl {
                 }
                 const size_t index=(size_t(z)*dimensions.y()+y)*dimensions.x()+x;
                 if (!alphaAccessor) {
-                    maxima[index]=nodeMaximum(accessor,lo.cwiseMax(density.minimum),hi.cwiseMin(density.maximum),
-                                              density.background,"density");
-                    continue;
+                    lo=lo.cwiseMax(density.minimum);
+                    hi=hi.cwiseMin(density.maximum);
                 }
-                maxima[index]=nodeMaximum(accessor,lo,hi,density.background,"density");
-                if (maxima[index]>0) {
-                    const double a=nodeMaximum(*alphaAccessor,lo,hi,alpha->background,"alpha");
+                // Apply the same unit conversion as the point queries before
+                // bounding the projected area. Its dependence on alpha is nonlinear.
+                maxima[index]=nodeMaximum(accessor,lo,hi,density.background,"density")/valueScale;
+                if (alphaAccessor && maxima[index]>0) {
+                    const double a=nodeMaximum(*alphaAccessor,lo,hi,alpha->background,"alpha")*valueScale;
                     // The normalized mean normal has projection >= -1. Both density
                     // and alpha interpolate within their respective corner extrema.
                     if (a>0) spatialMaxima[index]=paddedMaximum(maxima[index]*
@@ -232,7 +240,9 @@ struct ClassicLocalGrid::Impl {
 
 ClassicLocalGrid::ClassicLocalGrid(const std::string &file, const std::string &sdfName,
         const std::string &densityName, const Mat4f &fieldToWorld, int size, int resolution,
-        const std::string &alphaName) {
+        const std::string &alphaName, double valueScale) {
+    if (!(valueScale>0) || !std::isfinite(valueScale))
+        throw std::invalid_argument("classic_local: field.value_scale must be finite and positive");
     if (size<1 || size>64) throw std::invalid_argument("classic_local: macrocell_size must be in [1,64]");
     if (resolution<0) throw std::invalid_argument("classic_local: negative macrocell_resolution");
     Eigen::Matrix4d transform;
@@ -242,7 +252,7 @@ ClassicLocalGrid::ClassicLocalGrid(const std::string &file, const std::string &s
         throw std::invalid_argument("classic_local: field transform must be finite, affine and invertible");
     const Eigen::Matrix4d inverse=transform.inverse();
     _impl=std::make_unique<Impl>(file,sdfName,densityName,inverse.topLeftCorner<3,3>(),
-                               inverse.topRightCorner<3,1>(),size,resolution,alphaName);
+                               inverse.topRightCorner<3,1>(),size,resolution,alphaName,valueScale);
 }
 ClassicLocalGrid::~ClassicLocalGrid()=default;
 double ClassicLocalGrid::density(const V &world) const {
@@ -250,11 +260,13 @@ double ClassicLocalGrid::density(const V &world) const {
 }
 double ClassicLocalGrid::alpha(const V &world) const {
     if (!_impl->alpha) throw std::logic_error("classic_local: alpha_grid was not loaded");
-    return _impl->alpha->sample(world);
+    return _impl->alpha->sample(world)*_impl->valueScale;
 }
 bool ClassicLocalGrid::hasDensity(const V &world) const { return _impl->densityAt(world,true)!=0; }
 V ClassicLocalGrid::meanGradient(const V &world) const {
-    V gradient; _impl->sdf.sample(world,&gradient); return gradient;
+    V gradient;
+    _impl->sdf.sample(world,&gradient);
+    return gradient*_impl->valueScale;
 }
 
 ClassicLocalGrid::Cursor::Cursor(const ClassicLocalGrid &grid,const V &origin,
@@ -351,7 +363,7 @@ void ClassicLocalGrid::Cursor::appendVoxelBoundaries(std::vector<double> &knots)
 #else
 struct ClassicLocalGrid::Impl {};
 ClassicLocalGrid::ClassicLocalGrid(const std::string &,const std::string &,const std::string &,const Mat4f &,int,int,
-                                   const std::string &) {
+                                   const std::string &,double) {
     throw std::runtime_error("classic_local requires a build with NanoVDB support");
 }
 ClassicLocalGrid::~ClassicLocalGrid()=default;

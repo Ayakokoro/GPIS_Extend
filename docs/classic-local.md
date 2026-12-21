@@ -48,6 +48,7 @@ float grid inside `field`, as in the Dragon example.
   "sdf_grid": "sdf",
   "density_grid": "density",
   "alpha_grid": "alpha",
+  "value_scale": 0.01,
   "transform": {"scale": [1, 1, -1]}
 }
 ```
@@ -89,9 +90,35 @@ mapping back to the original scene is:
 
 Apply this only to data that has that reflection. Native macrofacet fields do
 not need it. The loader honors the stored grid transform and does not repair
-old baking sample-center offsets. Transforms place the field; stored density
-values retain their world-distance units. This medium does not infer the
-converter's band cutoff: it uses the zeros and values actually stored.
+old baking sample-center offsets. The converter's band cutoff is already
+encoded in the baked zeros.
+
+### Field value units
+
+`field.value_scale` is the number of world-distance units per stored scalar
+field unit. It must be finite and positive and defaults to 1. A field
+transform places the grid in the scene independently of this setting.
+For a uniform conversion factor `s`, the loader and renderer use
+
+```text
+grad sdf = s * grad sdf_baked
+rho      = rho_baked / s
+alpha    = s * alpha_baked                  (spatial roughness)
+C        = s^2 * C_source                   (stationary gradient covariance)
+```
+
+Both the mean field and its standard deviation scale by `s`, so their
+ratio is unchanged. The Gaussian density at zero scales by `1/s`, while
+the random gradient deviation scales by `s` when the correlation length
+is in world units. The local model still normalizes the mean gradient.
+The same converted density and roughness enter the tracking bounds,
+collision law, shadow transmittance, and visible-normal sampling.
+
+Dragon's original model was scaled by 0.01 with its field values retained
+in source units. Its scene sets `value_scale` to 0.01 to use the original
+NVDB directly. Omit the setting or use 1 for an already converted bake.
+Do not apply the conversion twice. This constant factor does not compensate
+for arbitrary spatial variation of the gradient norm or nonuniform scaling.
 
 ## Transport
 
@@ -102,7 +129,7 @@ zero. For a unit travel direction `w` the local law is
 meanG(x)   = normalize(grad sdf(x)), or zero
 G(x)       ~ Normal(meanG(x), C(x))
 area(x,w)  = E[max(-dot(w,G(x)), 0)]
-sigmaT(x,w)= bakedDensity(x) * area(x,w)
+sigmaT(x,w)= rho(x) * area(x,w)
 ```
 
 In stationary scenes `C` is the gradient covariance of the kernel. For
@@ -179,7 +206,7 @@ less than one ray epsilon from its exit to exercise boundary recovery.
 
 ## Validation
 
-On 2026-11-24 the Dragon example rendered at 128x64 on 8 CPU threads with
+Before enabling the field value conversion, the Dragon example rendered on 2026-11-24 at 128x64 on 8 CPU threads with
 seed 41. The renderer reported 0.216 s at 4 spp and 8.897 s at 128 spp.
 All 8,192 RGB pixels were finite in both EXRs. At grid node (44, 12, 41)
 the baked density was 1.891386 and alpha was 77.650703. The tangential

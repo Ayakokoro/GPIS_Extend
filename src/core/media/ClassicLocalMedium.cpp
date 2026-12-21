@@ -110,6 +110,9 @@ void ClassicLocalMedium::prepareForRender() {
         Vec3d a(0.0),b(0.0); a[i]=1; b[j]=1;
         covariance(i,j)=(*_covariance)(Derivative::First,Derivative::First,zero,zero,a,b);
     }
+    // The length scale is already in world coordinates. Only the field
+    // amplitude changes units, hence the square on its gradient covariance.
+    covariance*=_field.valueScale*_field.valueScale;
     _ndf=std::make_unique<ClassicGlobal::GaussianNdf>(covariance);
 }
 

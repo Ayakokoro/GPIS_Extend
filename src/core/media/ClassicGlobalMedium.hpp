@@ -9,14 +9,16 @@ namespace Tungsten {
 class MeanFunction;
 class CovarianceFunction;
 struct GpisSdfGrid;
+struct ClassicTracking;
 
-// Memoryless global_pointwise Gaussian microfacet medium. Only the SDF is
-// spatially tabulated; density and directional extinction are evaluated online.
+// Memoryless global_pointwise Gaussian microfacet medium. The SDF and optional
+// kernel parameters are tabulated. Directional extinction is evaluated online.
 class ClassicGlobalMedium : public Medium {
 protected:
     std::shared_ptr<MeanFunction> _mean;
     std::shared_ptr<CovarianceFunction> _covariance;
     std::unique_ptr<GpisSdfGrid> _sdfGrid;
+    std::unique_ptr<ClassicTracking> _classicTracking;
     std::unique_ptr<ClassicGlobal::GaussianNdf> _ndf;
     std::unique_ptr<ClassicGlobal::NonstationaryKernel> _nonstationary;
     std::string _materialType;
@@ -31,6 +33,7 @@ protected:
     void prepareMeanForRender();
     double track(PathSampleGenerator &sampler, const Ray &ray,
                  bool sampleCollision, double &eventT) const;
+    double trackGrid(PathSampleGenerator &, const Ray &, bool sampleCollision, double &eventT) const;
     // Shared classic distance law, before material/gradient sampling or advance.
     bool sampleDistanceEvent(PathSampleGenerator &, const Ray &, MediumState &, MediumSample &) const;
 public:

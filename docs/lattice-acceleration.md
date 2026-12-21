@@ -33,6 +33,21 @@
 | `lattice_adaptive_steps` | 0 | 单层内可取 0、2、4。2 使用有限系数余量，4 启用 4→2→1 概率预测。4 需要 three_sigma |
 | `lattice_spacing_in_ell` | 0.5 | 单层的固定世界格距 Δ = 0.5 ℓmin。跳步时不改变格距、相位或随机系数的编号 |
 | `kernel_radius_in_ell` | 3 | 单层卷积在局部 ℓ 单位下的支撑半径。它和场的 3σ 均值带宽独立 |
+| `lattice_multiresolution` | false | 选取两层独立平稳噪声，按局部相关长度加权，默认沿用 2.5 倍尺度 |
+| `lattice_dyadic` | false | 需同时开启 `lattice_multiresolution` 并使用 `proc_nonstationary`。启用 2 倍嵌套格点，层级从场景的实际最短相关长度开始 |
+
+### CPU 二进制多分辨率格点
+
+在双层介质中加入 `"lattice_dyadic": true`。两层共享本次自由程的弧长原点，独立生成随机系数。第 j 层使用 ℓⱼ = 2ʲ ℓmin 和 Δⱼ = `lattice_spacing_in_ell` × ℓⱼ。细层的偶数结点与粗层结点重合，奇数结点取粗层三次曲线的中点。遍历只需要细层边界以及参数折点和尺度切换点，混合端点值和导数后仍用 Hermite 三次求交。
+
+此开关同时改变层级倍率和锚点，可能改变混合协方差。Dragon 的旧尺度为 0.0256、0.064、0.16、0.4，二进制尺度为 0.0316、0.0632、0.1264、0.2528。双层默认支撑半径为 3/√2 倍各层相关长度，可用 `multires_kernel_radius_in_ell` 统一指定。保持 `lattice_adaptive_steps` 为 0。
+
+用同一台 CPU 对照两种设置，分别将以下命令的 `--two-level` 和 `--dyadic` 传给基准脚本。每个种子输出一个独立的 32 spp 图像，比较外观时先在线性空间合并种子。
+
+```powershell
+python tools/benchmark_lattice_acceleration.py --cases dragon --modes octree --width 1024 --spp 32 --threads 24 --seeds 41 73 --two-level --output outputs/dragon-legacy
+python tools/benchmark_lattice_acceleration.py --cases dragon --modes octree --width 1024 --spp 32 --threads 24 --seeds 41 73 --dyadic --output outputs/dragon-dyadic
+```
 
 ## 空间遍历与自适应
 
@@ -110,3 +125,23 @@ python -B tools/benchmark_lattice_acceleration.py --output outputs/lattice-accel
 python -B tools/benchmark_lattice_acceleration.py --output outputs/lattice-acceleration/two-level --cases dragon --width 128 --threads 12 --spp 1 --seeds 41 --modes off legacy octree nodes --two-level
 python -B tools/summarize_lattice_acceleration.py outputs/lattice-acceleration/paired outputs/lattice-acceleration/paired-grid outputs/lattice-acceleration/paired-chess --output outputs/lattice-acceleration/report --sheet --difference off --gain 8
 ```
+
+## 倾斜平面的固定相位检验
+
+`tools/surface_compare/tilted_plane.py` 在 `gpis-scenes/tilted-plane` 生成一个共享的三线性 OpenVDB 均值场以及 `lattice.json`、`coarse.json`、`sparse.json`。用 Tungsten 直接打开可查看透视预览。只生成场景时给脚本加 `--setup-only`。
+
+正交实验调用各自的 CPU `sampleDistance`，取首次命中的位置与法线，关闭自适应步进和 3σ 裁剪，所有方法均在均值 ±8σ 的同一段内求交。平面为 μ = (z + 0.5x)/√1.25，σ = 0.00625，ℓ = 0.0625。沿 −Z 方向投射平行射线，均值面的深度从 0.25 扫到 0.75。单层平稳场在 Δ = 0.5ℓ 和 2ℓ 时分别扫过 16 和 4 个格距。随机相位通过平移非条件射线原点实现，保持世界空间求交区间与深度基准不变。
+
+在已配置 OpenVDB、OpenEXR、TBB 和 nlohmann_json 的 Windows 构建目录中运行以下命令。报告脚本需要 NumPy。
+
+```powershell
+cmake -S . -B build -DTUNGSTEN_BUILD_LATTICE_CUBIC_TESTS=ON
+cmake --build build --config Release --target resample_sdf_mean tilted_plane_probe --parallel 8
+python -B tools/surface_compare/tilted_plane.py
+python -B tools/surface_compare/tilted_plane.py --tag confirm --modes fixed random --seed 73 --spp 1024
+python -B tools/surface_compare/tilted_plane_report.py
+```
+
+`outputs/tilted-plane/main/index.html` 提供正交首碰图、各相位曲线和预设频率上的第一谐波振幅。漫反射取 max(n·L, 0)，高光响应取 max(n·n₀, 0)¹²⁸，统计不含阴影和多次反弹。`columns.csv` 和 `metrics.json` 保存列统计及各项测量。`comparison.png` 从上到下为 0.5ℓ 固定、2ℓ 固定、2ℓ 随机的高光响应，按行分组平均以降低噪声。
+
+稀疏卷积用 1D 和 ℓ/32 步长。原有插值回退逻辑偶尔会返回区间外的 t = 0。探针在这种情况下用相同的随机场、步进起点与步长重新定位第一个变号区间，再二分求根并重新计算法线。重算次数记录在 `sparse-counts.json`。该处理仅在探针内生效。

@@ -80,6 +80,14 @@ PointStatistics NonstationaryKernel::statistics(const Vec3d &p, double mean,
     return result;
 }
 
+double NonstationaryKernel::maximumSigmaInBall(const Vec3d &center,double radius) const
+{
+    if (!_kernel.amplitudeField()) return maximumSigma();
+    const double value=(*_kernel.amplitudeField())(center);
+    const double delta=_amplitudeBounds.gradientNorm*radius + 1e-12*_amplitudeBounds.maximum;
+    return _baseSigma*std::min(_amplitudeBounds.maximum,value+delta);
+}
+
 double NonstationaryKernel::majorant(const Vec3d &center, double radius, double meanLower,
                                      double meanUpper, double meanGradientBound) const
 {

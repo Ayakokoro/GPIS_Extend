@@ -314,9 +314,48 @@ void spatialAlphaChecks(const std::filesystem::path &file) {
     close(reflected->extinction(Vec3d(0,-midpoint.y(),midpoint.z()),-tangent),medium->extinction(midpoint,tangent),
         1e-6,"spatial roughness follows the field transform");
 }
+std::string withValueScale(std::string json,double scale) {
+    json.insert(json.find("\"macrocell_size\""),"\"value_scale\":"+std::to_string(scale)+",");
+    return json;
+}
+void valueScaleChecks(const std::filesystem::path &file) {
+    constexpr double scale=0.01;
+    const V p(0,0.575,0.4),w(0,0,-1),normal=V(0.3,0,2).normalized();
+    const Vec3d point(p.x(),p.y(),p.z()),dir(w.x(),w.y(),w.z());
+    for (bool spatial:{false,true}) {
+        const auto source=spatial ? mediumJson(file,1,"{}","","alpha") : mediumJson(file,1);
+        auto medium=parse(withValueScale(source,scale));
+        // The midpoint alpha is (0.5+16)/2. Oblique incidence exposes a missing
+        // reciprocal density scale that would cancel in a tangent-ray test.
+        const double deviation=scale*(spatial ? 8.25/std::sqrt(2.0) : 1.0);
+        const double expected=density(p)/scale*area(normal,w,deviation);
+        close(medium->extinction(point,dir),expected,1e-4,"scaled non-tangent extinction");
+        require((medium->localMeanGradient(point)-normal).norm()<2e-6,"unit normal after field scaling");
+        const auto mean=medium->phaseMean(point);
+        require(mean && (*mean*(spatial ? deviation : 1.)-normal).norm()<2e-6,"scaled phase mean");
+        if (!spatial)
+            require((medium->ndf().covariance()-scale*scale*Eigen::Matrix3d::Identity()).norm()<1e-12,
+                    "stationary gradient covariance scales quadratically");
+
+        ClassicLocalGrid grid(file.generic_string(),"sdf","density",Mat4f(),1,0,spatial ? "alpha" : "",scale);
+        close(grid.density(p),density(p)/scale,1e-5,"density converted to inverse world distance");
+        if (spatial) close(grid.alpha(p),8.25*scale,1e-9,"scaled trilinear alpha");
+        ClassicLocalGrid::Cursor cursor(grid,p,w,0,0.01);
+        ClassicLocalGrid::Segment block;
+        require(cursor.next(block) && block.densityMaximum>=grid.density(p),"scaled density bound");
+        if (spatial) require(block.spatialExtinctionMaximum>=expected,"scaled spatial extinction bound");
+
+        rapidjson::Document doc;
+        auto saved=medium->toJson(doc.GetAllocator());
+        require(saved["field"].HasMember("value_scale"),"preserve field scale");
+        rapidjson::StringBuffer buffer; rapidjson::Writer<rapidjson::StringBuffer> writer(buffer); saved.Accept(writer);
+        close(parse(buffer.GetString())->extinction(point,dir),medium->extinction(point,dir),0,"scale round trip");
+    }
+}
 void validationChecks(const std::filesystem::path &file,const std::filesystem::path &output) {
     auto rejects=[](const std::string &json) { try { parse(json); } catch (const std::exception &) { return true; } return false; };
     require(rejects(mediumJson(file,0)),"invalid macrocell size");
+    for (double scale:{0.,-1.}) require(rejects(withValueScale(mediumJson(file),scale)),"nonpositive value scale");
     auto fixed=mediumJson(file);
     fixed.replace(fixed.find("\"macrocell_size\":4"),std::string("\"macrocell_size\":4").size(),"\"macrocell_resolution\":7");
     auto fixedMedium=parse(fixed);
@@ -374,7 +413,8 @@ int main(int argc,char **argv) {
         require(argc==2,"expected fixture output directory");
         const auto output=std::filesystem::absolute(argv[1]); std::filesystem::create_directories(output);
         const auto file=output/"field.nvdb"; fixture(file);
-        gridChecks(file); transportChecks(file); spatialAlphaChecks(file); validationChecks(file,output); renderFixture(file,output);
+        gridChecks(file); transportChecks(file); spatialAlphaChecks(file);
+        valueScaleChecks(file); validationChecks(file,output); renderFixture(file,output);
         conditionalBandChecks(output/"two-bands.nvdb");
         std::cout<<"classic_local checks passed\n"; return 0;
     } catch (const std::exception &error) { std::cerr<<error.what()<<"\n"; return 1; }

@@ -186,6 +186,9 @@ def prepare_case(args, case):
                 m["lattice_multiresolution"] = True
     else:
         scene["media"] = [convert_medium(medium, case, args) for medium in scene["media"]]
+    if args.dyadic:
+        for medium in scene["media"]:
+            medium["lattice_dyadic"] = True
     w, h = scene["camera"]["resolution"]
     scene["camera"]["resolution"] = [args.width, max(1, round(args.width * h / w))]
     # A tile-wide RNG causes one changed path length to scramble all
@@ -271,6 +274,7 @@ def prepare(args):
             lattice_info=args.lattice_info,
             independent_path_sampling=not args.tile_sampling,
             two_level=args.two_level,
+            dyadic=args.dyadic,
             flags={m: flags(m, args) for m in args.modes},
             reference=args.reference,
             jobs=tasks,
@@ -426,6 +430,7 @@ def main():
     p.add_argument("--band-sigma", type=float, default=3.0)
     p.add_argument("--leaf-size", type=int, choices=(1, 2, 4, 8), default=1)
     p.add_argument("--two-level", action="store_true", help="Use procedural two-level kernels with off/legacy/octree/nodes.")
+    p.add_argument("--dyadic", action="store_true", help="Use nested 2:1 levels anchored at the minimum length (implies --two-level).")
     p.add_argument("--short-ell", type=float, default=0.002)
     p.add_argument("--dragon-mean", type=Path)
     p.add_argument("--shaderball-mean", type=Path)
@@ -436,6 +441,8 @@ def main():
     args = p.parse_args()
     if not 0 < args.band_sigma < float("inf"):
         p.error("--band-sigma must be positive and finite")
+    if args.dyadic:
+        args.two_level = True
     if args.two_level and (set(args.cases) - {"dragon", "statue", "chess-set", "native-varying"} or
                            set(args.modes) & {"adaptive", "both"}):
         p.error("use --two-level with procedural cases and without adaptive/both")

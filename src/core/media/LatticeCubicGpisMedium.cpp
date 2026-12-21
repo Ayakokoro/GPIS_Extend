@@ -352,6 +352,9 @@ void LatticeCubicGpisMedium::fromJson(JsonPtr value, const Scene &scene) {
     value.getField("lattice_spacing_in_ell",_spacingInEll);
     value.getField("kernel_radius_in_ell",_radiusInEll);
     value.getField("lattice_multiresolution",_multiResolution);
+    value.getField("lattice_dyadic",_dyadic);
+    if (_dyadic && (!_multiResolution || !dynamic_cast<const ProceduralNonstationaryCovariance *>(_covariance.get())))
+        value.parseError("lattice_dyadic requires lattice_multiresolution and proc_nonstationary covariance");
     if (_multiResolution && _radiusInEll!=3.0f)
         value.parseError("use multires_kernel_radius_in_ell for a custom two-level support radius");
     _multiresRadiusInEll.reset();
@@ -396,6 +399,7 @@ rapidjson::Value LatticeCubicGpisMedium::toJson(Allocator &allocator) const {
     value.AddMember("lattice_spacing_in_ell",_spacingInEll,allocator);
     if (_multiResolution) value.AddMember("lattice_multiresolution",true,allocator);
     else value.AddMember("kernel_radius_in_ell",_radiusInEll,allocator);
+    if (_dyadic) value.AddMember("lattice_dyadic",true,allocator);
     if (_multiresRadiusInEll) value.AddMember("multires_kernel_radius_in_ell",*_multiresRadiusInEll,allocator);
     value.AddMember("step_size",_entryStepSize,allocator);
     value.AddMember("geometry_pruning",_prune,allocator);
@@ -423,7 +427,7 @@ void LatticeCubicGpisMedium::prepareForRender() {
     _twoLevel.reset();
     if (varying && _multiResolution)
         _twoLevel=std::make_unique<TwoLevelLatticeModel>(*varying,_spacingInEll,
-            _multiresRadiusInEll.value_or(TwoLevelLatticeKernel::DefaultRadiusInEll));
+            _multiresRadiusInEll.value_or(TwoLevelLatticeKernel::DefaultRadiusInEll),_dyadic);
     else if (varying) _varying=std::make_unique<VaryingLatticeModel>(*varying,_spacingInEll,_radiusInEll);
     const auto *params=_varying ? &_varying->parameters : _twoLevel ? &_twoLevel->parameters : nullptr;
     if (tabulated || (params && params->minSigma==0.)) {
@@ -484,6 +488,22 @@ void LatticeCubicGpisMedium::prepareForRender() {
         }
     }
 #endif
+}
+
+LatticeCubicGpisMedium::ParameterSample LatticeCubicGpisMedium::parametersAt(Vec3d p,Vec3d d) const {
+#if OPENVDB_AVAILABLE
+    if (const auto &grid=_acceleration->gridModel) {
+        const auto q=GridLatticeRayField(*grid,eigen(p),eigen(d),0).parameterSample(0.);
+        return {q.p.sigma,q.p.ell,vec(q.sigmaGradient),vec(q.ellGradient)};
+    }
+#endif
+    if (_twoLevel || _varying) {
+        const auto &field=_twoLevel ? _twoLevel->parameters : _varying->parameters;
+        const auto q=field.sample(eigen(p),eigen(d),0.,1);
+        return {q.sigma.value,q.ell.value,q.sigma.gradient,q.ell.gradient};
+    }
+    const auto &se=dynamic_cast<const SquaredExponentialCovariance &>(*_covariance);
+    return {_sigma,se.lengthScale(),Vec3d(0.),Vec3d(0.)};
 }
 
 std::optional<float> LatticeCubicGpisMedium::trace(PathSampleGenerator &sampler, const Ray &ray,
@@ -581,6 +601,22 @@ std::optional<float> LatticeCubicGpisMedium::traceField(const Model &model,PathS
             // An inward reflection starts at an observed zero. For U=0,
             // the next marching point is the first distinct occupancy probe.
             if (inwardBirth && *flight.entryProbe==0) flight.entryProbe=_entryStepSize;
+        }
+    }
+    // Snapshot the input, before tracing. In particular a hit must not
+    // shorten the interval used when replaying other independent samples.
+    if (state && state->distanceDiagnostic && state->distanceDiagnostic->collectFlight) {
+        auto &out=state->distanceDiagnostic->flight;
+        out={{"model","lattice_cubic_gpis"},{"medium",name()},
+             {"origin",{origin.x(),origin.y(),origin.z()}},
+             {"direction",{axis.x(),axis.y(),axis.z()}},
+             {"near",ray.nearT()*speed},{"length",ray.farT()*speed},
+             {"continuation",end!=nullptr},{"age",age},{"conditioned",hit!=nullptr},
+             {"full_gradient",_inheritFullGradient}};
+        if (hit) {
+            out["start_value"]=hit->value;
+            out["start_gradient"]={hit->gradient.x(),hit->gradient.y(),hit->gradient.z()};
+            out["start_derivative"]=retainedDirection ? hit->derivative : hit->gradient.dot(axis);
         }
     }
     const double limit=age+double(ray.farT())*speed;

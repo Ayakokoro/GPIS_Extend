@@ -174,16 +174,23 @@ public:
 
     struct WidthPlane { int axis; double coordinate, ell; };
 
-    // Invert the procedural log(1 + ls) ramp, before multiplying by the
-    // stationary covariance length. The sparse-convolution levels are powers
-    // of the dimensionless ls, not powers of a world-space distance.
-    std::vector<WidthPlane> levelPlanes(double levelRatio) const {
+    // Anchor dyadic levels at the actual shortest plateau. The conservative
+    // minEll may be rounded down and would introduce a spurious tiny level.
+    double shortestEll() const {
+        const auto widths=plateaus();
+        return std::min(widths[0],widths[1]);
+    }
+
+    // Invert the log(1 + ls) ramp in dimensionless procedural coordinates.
+    std::vector<WidthPlane> levelPlanes(double levelRatio,bool anchorAtMinimum=false) const {
         std::vector<WidthPlane> planes;
         if (_width.axis<0 || _width.startValue==_width.endValue) return planes;
         const double low=std::min(_width.startValue,_width.endValue);
         const double high=std::max(_width.startValue,_width.endValue);
-        for (int level=int(std::floor(std::log(low)/std::log(levelRatio)));; ++level) {
-            const double scale=std::pow(levelRatio,level);
+        const double anchor=anchorAtMinimum ? low : 1.;
+        const int first=anchorAtMinimum ? 1 : int(std::floor(std::log(low)/std::log(levelRatio)));
+        for (int level=first;; ++level) {
+            const double scale=anchor*std::pow(levelRatio,level);
             if (scale>=high) break;
             if (scale<=low) continue;
             const double coordinate=_width.start+
