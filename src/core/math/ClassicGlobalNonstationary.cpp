@@ -80,6 +80,19 @@ PointStatistics NonstationaryKernel::statistics(const Vec3d &p, double mean,
     return result;
 }
 
+double NonstationaryKernel::maximumSigmaInBox(const Vec3d &lo,const Vec3d &hi) const
+{
+    if (_amplitudeBounds.gradientNorm==0.) return maximumSigma();
+    // ProceduralNoise only provides parameter bounds for monotone axis ramps.
+    // Both endpoints are needed because the ramp can decrease.
+    const auto *field=_kernel.amplitudeField().get();
+    if (dynamic_cast<const ProceduralNoise *>(field)) {
+        const double peak=_baseSigma*std::max((*field)(lo),(*field)(hi));
+        return std::min(maximumSigma(),peak*(1.+1.e-7)+1.e-12*maximumSigma());
+    }
+    return maximumSigmaInBall((lo+hi)*.5,(hi-lo).length()*.5);
+}
+
 double NonstationaryKernel::maximumSigmaInBall(const Vec3d &center,double radius) const
 {
     if (!_kernel.amplitudeField()) return maximumSigma();

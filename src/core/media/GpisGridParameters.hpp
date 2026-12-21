@@ -93,6 +93,23 @@ public:
             a[k]=int(std::floor(std::clamp(center[k]-half[k]-pad,low,high)))-_first[k];
             b[k]=int(std::ceil(std::clamp(center[k]+half[k]+pad,low,high)))-_first[k];
         }
+        return vertexSigmaBound(a,b);
+    }
+
+    // The SDF and parameter grid share their index transform and clamp.
+    // A width-w leaf needs exactly its (w+1)^3 vertices, even on a rotated
+    // grid. A world AABB round trip would also include adjacent cells.
+    double sigmaInCells(const Vec3i &first,int width) const {
+        int a[3], b[3];
+        for (int k=0;k<3;++k) {
+            a[k]=std::clamp(first[k]-_first[k],0,_count[k]-1);
+            b[k]=std::clamp(first[k]-_first[k]+width,0,_count[k]-1);
+        }
+        return vertexSigmaBound(a,b);
+    }
+
+private:
+    double vertexSigmaBound(const int a[3],const int b[3]) const {
         float m=0;
         for (int z=a[2];z<=b[2];++z) for (int y=a[1];y<=b[1];++y) {
             const auto *row=&_nodes[z*_stride[2]+y*_stride[1]];
@@ -101,7 +118,6 @@ public:
         return std::min(maxSigma,_baseSigma*m*(1.+1.e-10));
     }
 
-private:
     std::size_t offset(const std::array<int,3> &cell) const {
         std::size_t first=0;
         for (int k=0;k<3;++k)

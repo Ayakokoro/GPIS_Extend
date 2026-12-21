@@ -67,6 +67,9 @@ public:
     double minimumSigma() const { return std::max(_floor,_grid.minSigma); }
     double maximumSigma() const { return std::max(_floor,_grid.maxSigma); }
     double sigmaInBox(const V &lo,const V &hi) const { return std::max(_floor,_grid.sigmaInBox(lo,hi)); }
+    double sigmaInCells(const Vec3i &first,int width) const {
+        return std::max(_floor,_grid.sigmaInCells(first,width));
+    }
     double sigma(const Vec3d &p) const { return parameters(p).sigma; }
     PointStatistics statistics(const Vec3d &p,double mean,const V &gradient) const {
         return conditional(parameters(p),mean,gradient);

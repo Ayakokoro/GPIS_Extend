@@ -1,6 +1,7 @@
 #pragma once
 
 #if OPENVDB_AVAILABLE
+#include "math/Vec.hpp"
 #include <Eigen/Core>
 #include <array>
 #include <cstdint>
@@ -25,8 +26,13 @@ struct LatticeBandIndex {
     std::vector<Node> nodes;
     std::vector<Brick> bricks;
     using Amplitude=std::function<double(const Eigen::Vector3d &,const Eigen::Vector3d &)>;
+    // Bounds are queried during construction only. A sampled parameter grid
+    // shares the SDF index space and can use the exact leaf vertices.
+    using CellAmplitude=std::function<double(const Vec3i &first,int width)>;
     void build(const GpisSdfGrid &grid, double maxSigma, int leaf,
                const Amplitude &maxInBox=Amplitude(),double bandSigma=3.);
+    void buildFromCells(const GpisSdfGrid &grid,double maxSigma,int leaf,
+                        const CellAmplitude &maxInCells,double bandSigma);
 };
 
 class GpisSdfCubicRay {

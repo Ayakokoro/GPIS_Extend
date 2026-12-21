@@ -251,20 +251,23 @@ void ClassicGlobalMedium::prepareForRender()
     }
     if (tracking.octree) {
         _sdfGrid->buildMacrocells(8,true);
-        LatticeBandIndex::Amplitude maximum;
-        double sigma=_sigma;
         if (tracking.grid) {
-            sigma=tracking.grid->maximumSigma();
-            maximum=[this](const Eigen::Vector3d &lo,const Eigen::Vector3d &hi) {
-                return _classicTracking->grid->sigmaInBox(lo,hi);
-            };
-        } else if (_nonstationary) {
-            sigma=_nonstationary->maximumSigma();
-            maximum=[this](const Eigen::Vector3d &lo,const Eigen::Vector3d &hi) {
-                return _nonstationary->maximumSigmaInBall(vec(0.5*(lo+hi)),0.5*(hi-lo).norm());
-            };
+            tracking.band.buildFromCells(*_sdfGrid,tracking.grid->maximumSigma(),tracking.leaf,
+                [&tracking](const Vec3i &first,int width) {
+                    return tracking.grid->sigmaInCells(first,width);
+                },tracking.width);
+        } else {
+            LatticeBandIndex::Amplitude maximum;
+            double sigma=_sigma;
+            if (_nonstationary) {
+                sigma=_nonstationary->maximumSigma();
+                if (_nonstationary->minimumSigma()<sigma)
+                    maximum=[this](const Eigen::Vector3d &lo,const Eigen::Vector3d &hi) {
+                        return _nonstationary->maximumSigmaInBox(vec(lo),vec(hi));
+                    };
+            }
+            tracking.band.build(*_sdfGrid,sigma,tracking.leaf,maximum,tracking.width);
         }
-        tracking.band.build(*_sdfGrid,sigma,tracking.leaf,maximum,tracking.width);
     }
 #endif
 }

@@ -110,6 +110,66 @@ static void checkBand(GpisSdfGrid &grid)
     }
 }
 
+static void checkLocalBand()
+{
+    GpisSdfGrid grid;
+    grid.data.origin=Vec3i(0);
+    grid.data.dimensions=Vec3i(25,33,25);
+    grid.data.clampMin=Vec3f(0.f);
+    grid.data.clampMax=Vec3f(23.75f,31.75f,23.75f);
+    grid.worldToIndex.setIdentity();
+    grid.worldToIndex(0,0)=2.;
+    grid.translation=V(8,0,0);
+    grid.offset=0.;
+    grid.data.values.assign(25*33*25,1.f);
+    // A second interior brick has an opposite-sign corner in its first cell.
+    grid.data.values[(9*33+17)*25+9]=-1.f;
+    for (bool negative:{false,true}) {
+        grid.scale=negative ? -1. : 1.;
+        grid.initializeMagnitudeBounds();
+        grid.buildMacrocells(8,true);
+        for (int leaf:{1,2,4,8}) {
+            // The brick spans world x in [0,4]. Only its first 1, 2 or 4
+            // cells have sigma=1/8 throughout. The full brick reaches 1.
+            const double edge=0.5*std::min(leaf,4);
+            const auto amplitude=[edge](const V &lo,const V &hi) {
+                const double rise=std::max({0.,hi.x()-edge,-1.-lo.y(),hi.y()-33.});
+                return std::min(1.,0.125+2*rise);
+            };
+            LatticeBandIndex band;
+            band.build(grid,1.,leaf,amplitude);
+            const auto skip=[&](double x,double y,bool up) {
+                GpisSdfCubicRay ray(grid,V(x,y,8.25),V(1,0,0));
+                return ray.skipBand(0.,4.,band,up);
+            };
+            require(skip(0.125,8.25,negative)==(leaf==8 ? 0. : edge-0.125),
+                "local amplitude must clear only the low-sigma cells");
+            require(skip(0.125,8.25,!negative)==0.,"local band skipped the wrong side");
+            require(skip(edge,8.25,negative)==0.,"band ignored the high-sigma side of a leaf");
+            require(skip(0.125,16.25,negative)==0.,"local band skipped a mixed-sign cell");
+            // The mean clamps along y, but the amplitude can grow outside the grid.
+            for (double y:{-2.,34.})
+                require(skip(0.125,y,negative)==0.,"clamped band needs the global amplitude");
+        }
+    }
+
+    // Both individual cells clear their own thresholds. In a 2-cell leaf
+    // the smaller mean must also clear the larger amplitude of its neighbour.
+    grid.scale=1.;
+    for (int z=0;z<25;++z) for (int y=0;y<33;++y) for (int x=0;x<25;++x)
+        grid.data.values[(z*33+y)*25+x]=1.6f+.75f*(x-8);
+    grid.initializeMagnitudeBounds();
+    grid.buildMacrocells(8,true);
+    const auto ramp=[](const V &,const V &hi) { return std::clamp(.25+.5*hi.x(),.25,1.); };
+    for (int leaf:{1,2,4,8}) {
+        LatticeBandIndex band;
+        band.build(grid,1.,leaf,ramp);
+        GpisSdfCubicRay ray(grid,V(.125,8.25,8.25),V(1,0,0));
+        require((ray.skipBand(0.,4.,band,false)>0.)==(leaf==1),
+                "a larger leaf must use a single amplitude bound for the whole region");
+    }
+}
+
 static void checkAdaptive(GpisSdfGrid &grid)
 {
     // A sloping mean with a derivative discontinuity at x=6. The worst
@@ -182,6 +242,7 @@ int main()
         require(ray.skipPositive(23,40,0)==23,"hierarchy missed an interior negative node");
     }
     checkBand(grid);
+    checkLocalBand();
     checkAdaptive(grid);
     std::cout<<"SDF ray cubics, clamp/face traversal, signed band and adaptive skips passed\n";
 #endif

@@ -24,6 +24,7 @@ public:
     explicit NonstationaryKernel(const ProceduralNonstationaryCovariance &kernel);
     double minimumSigma() const { return _baseSigma*_amplitudeBounds.minimum; }
     double maximumSigma() const { return _baseSigma*_amplitudeBounds.maximum; }
+    double maximumSigmaInBox(const Vec3d &lo,const Vec3d &hi) const;
     double maximumSigmaInBall(const Vec3d &center, double radius) const;
     PointStatistics statistics(const Vec3d &p, double mean, const Eigen::Vector3d &gradient) const;
     // Conservative constant on a segment contained in this world-space ball.

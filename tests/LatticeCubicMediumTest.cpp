@@ -230,6 +230,16 @@ void testGridParameters(const fs::path &path) {
     g.translation=V(1,1,0);
     const GridLatticeModel model(*cov,g,.5f,3.f);
     require(model.minEll<model.maxEll,"grid test did not span threshold");
+    // A leaf uses all its interpolation nodes, with no neighbouring halo.
+    // The last leaf can run past the clamp in any of the three axes.
+    for (int width : {1,2,4,8}) for (int z=0;z<=32;z+=width) {
+        double peak=0.;
+        for (int k=z;k<=std::min(32,z+width-1);++k)
+            for (int j=0;j<std::min(3,width);++j) for (int i=0;i<std::min(3,width);++i)
+                peak=std::max(peak,model.cellBounds({i,j,k}).maxSigma);
+        const double bound=model.sigmaInCells(Vec3i(0,0,z),width);
+        require(bound>=peak && bound<=peak*(1.+1.e-8),"wrong grid amplitude extent for leaf");
+    }
     for (int side : {-1,1}) {
         GridLatticeRayField field(model,V(0,0,side<0 ? 2. : 0.),side*V::UnitZ(),743);
         for (int pass=0;pass<2;++pass) {
