@@ -21,8 +21,46 @@ static std::shared_ptr<GaussianProcess> process(double sigma, double ell) {
     auto gp=scene.fetchGaussianProcess(doc)->get_gaussian_process(); gp->loadResources();
     return gp;
 }
+
+static void checkMultiresolutionBoundary() {
+    JsonDocument doc(Path("scale-boundary-test.json"), R"({
+        "type":"standard", "mean":{"type":"homogeneous","offset":0},
+        "covariance":{"type":"proc_nonstationary","multiResolutionGrid":true,
+            "cov":{"type":"squared_exponential","sigma":1,"lengthScale":1},
+            "ls":{"type":"noise","noise":"left_right","min":0.0316,"max":0.223,"start":-0.5,"end":0}}
+    })");
+    Scene scene;
+    auto gp = scene.fetchGaussianProcess(doc)->get_gaussian_process();
+    gp->loadResources();
+    SparseConvolutionNoiseRealization noise(gp, GPCorrelationContext::RenewalPlus,
+        2, 10, false, false, true, SparseConv1DSamplingScheme::MIS, false, false, 0);
+    UniformSampler sampler;
+    // Dragon's length scale crosses 2.5^-3 near x = -0.40915056.
+    const Vec3f left(-0.40916f, 0.f, 0.f), right(-0.40914f, 0.f, 0.f);
+    const auto lo = noise.kernelScaleLevelRatio(left), hi = noise.kernelScaleLevelRatio(right);
+    require(lo.y() == hi.x() && lo.w() > .999f && hi.z() > .999f, "shared layer at boundary");
+    for (bool forward : {true, false}) {
+        const Vec3f origin = forward ? left : right, query = forward ? right : left;
+        const Vec3f dir = (query - origin).normalized();
+        const float t = (query - origin).length();
+        // Subtract the same unconditioned realization to isolate a unit value update.
+        noise.coeff_1D.ray_origin = origin;
+        noise.coeff_1D.value_scale = 1.f;
+        const float prior = noise.evaluateValueNoise1D(query, t, dir, 173, sampler, false);
+        const float updated = noise.evaluateValueNoise1D(query, t, dir, 173, sampler, true);
+        close(updated - prior, 1., 1e-4, "conditioning lost across scale boundary");
+
+        const float independentScale = forward ? hi.y() : lo.x();
+        const float radius = gp->_cov->splattingKernelRadius(true, 1.f);
+        const auto independent = noise.evaluateNoise1DNormalized(query, t, dir, 173, sampler, 10.f, radius, independentScale, false);
+        const auto conditioned = noise.evaluateNoise1DNormalized(query, t, dir, 173, sampler, 10.f, radius, independentScale, true);
+        require(independent == conditioned, "unshared layer received an origin update");
+    }
+}
+
 int main() {
     try {
+        checkMultiresolutionBoundary();
         int cases=0,pdfs=0;
         for (auto param : {std::pair<double,double>{.04,.05},{.02,.2},{.08,.4}}) {
             auto gp=process(param.first,param.second);

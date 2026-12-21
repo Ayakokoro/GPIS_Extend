@@ -169,8 +169,8 @@ float SparseConvolutionNoiseRealization::evaluateValueNoise1D(const Vec3f& p, co
         return evaluateNoise1DNormalized(p, t, rayDir, seed, sampler, _impulseDensity, _gp->_cov->splattingKernelRadius(true, 1.0), 1.0, conditioning).x();
     else {
         Vec4f info = kernelScaleLevelRatio(p);
-        float noise_low = evaluateNoise1DNormalized(p, t, rayDir, seed, sampler, _impulseDensity, _gp->_cov->splattingKernelRadius(true, 1.0), info.x(), conditioning, true).x();
-        float noise_high = evaluateNoise1DNormalized(p, t, rayDir, seed, sampler, _impulseDensity, _gp->_cov->splattingKernelRadius(true, 1.0), info.y(), conditioning, false).x();
+        float noise_low = evaluateNoise1DNormalized(p, t, rayDir, seed, sampler, _impulseDensity, _gp->_cov->splattingKernelRadius(true, 1.0), info.x(), conditioning).x();
+        float noise_high = evaluateNoise1DNormalized(p, t, rayDir, seed, sampler, _impulseDensity, _gp->_cov->splattingKernelRadius(true, 1.0), info.y(), conditioning).x();
         return info.z() * noise_low + info.w() * noise_high;
     }
 }
@@ -244,8 +244,8 @@ Vec3f SparseConvolutionNoiseRealization::evaluateGradientNoise1D(const Vec3f& p,
     else {
         // The same logic as above, extended to multi-resolution noise
         Vec4f scaleInfo = kernelScaleLevelRatio(p);
-        Vec3f grad_iso_ray_base_low = evaluateNoise1DNormalized(p, tTotal, rayDir, seed, sampler, _impulseDensity, _gp->_cov->splattingKernelRadius(true, 1.0), scaleInfo.x(), conditioning, true).yzw();
-        Vec3f grad_iso_ray_base_high = evaluateNoise1DNormalized(p, tTotal, rayDir, seed, sampler, _impulseDensity, _gp->_cov->splattingKernelRadius(true, 1.0), scaleInfo.y(), conditioning, false).yzw();
+        Vec3f grad_iso_ray_base_low = evaluateNoise1DNormalized(p, tTotal, rayDir, seed, sampler, _impulseDensity, _gp->_cov->splattingKernelRadius(true, 1.0), scaleInfo.x(), conditioning).yzw();
+        Vec3f grad_iso_ray_base_high = evaluateNoise1DNormalized(p, tTotal, rayDir, seed, sampler, _impulseDensity, _gp->_cov->splattingKernelRadius(true, 1.0), scaleInfo.y(), conditioning).yzw();
         sampler.set_state(MathUtil::xxhash32(info.pixelSampleSegment) + MathUtil::xxhash32(info.sceneSeed) + 1u);
         Eigen::VectorXd xy_1_low = sample_standard_normal(2, sampler) / sqrt(2.f);
         Eigen::VectorXd xy_1_high = sample_standard_normal(2, sampler) / sqrt(2.f);
@@ -376,7 +376,7 @@ Vec4f SparseConvolutionNoiseRealization::evaluateNoise3DIsotropicRayNormalized(c
     return noise_world;
 }
 
-Vec4f SparseConvolutionNoiseRealization::evaluateNoise1DNormalized(const Vec3f& p, const float t, const Vec3f& rayDir, const uint seed, UniformSampler& sampler, float impulseDensity, float kernelRadius, float kernelSpatialScale, bool conditioning, bool multiResLowLevel) {
+Vec4f SparseConvolutionNoiseRealization::evaluateNoise1DNormalized(const Vec3f& p, const float t, const Vec3f& rayDir, const uint seed, UniformSampler& sampler, float impulseDensity, float kernelRadius, float kernelSpatialScale, bool conditioning) {
     // The logic is similar to evaluateNoise3DIsotropicRayNormalized, but evaluating 1D noise along the ray in isotropic ray space
     Vec3f ray_dir_iso = _gp->_cov->transformPosDirWorldtoLocal(rayDir, 1.0).normalized();
     TangentFrame coord = TangentFrame(ray_dir_iso);
@@ -394,8 +394,15 @@ Vec4f SparseConvolutionNoiseRealization::evaluateNoise1DNormalized(const Vec3f& 
     if (_activateConditioning && conditioning) {
         float origin_scale_factor = 1.0;
         if (_multiResolutionGrid) {
-            Vec4f origin_info = kernelScaleLevelRatio(coeff_1D.ray_origin);
-            origin_scale_factor = multiResLowLevel ? origin_info.z() : origin_info.w();
+            // A shared layer can switch from the upper to the lower slot across a boundary.
+            // Both scales are discrete powers of the same base from kernelScaleLevelRatio.
+            const Vec4f origin_info = kernelScaleLevelRatio(coeff_1D.ray_origin);
+            if (kernelSpatialScale == origin_info.x())
+                origin_scale_factor = origin_info.z();
+            else if (kernelSpatialScale == origin_info.y())
+                origin_scale_factor = origin_info.w();
+            else
+                return Vec4f(noise.x(), 0.f, 0.f, noise.y()); // Independent of the origin.
         }
 
         Vec3f origin_iso = _gp->_cov->transformPosDirWorldtoLocal(coeff_1D.ray_origin, kernelSpatialScale);
@@ -687,8 +694,8 @@ void SparseConvolutionNoiseRealization::neeShared(const Vec3f& rayDir, const Vec
     }
     else {
         Vec4f multiResinfo = kernelScaleLevelRatio(p);
-        Vec3f grad_iso_ray_base_low = evaluateNoise1DNormalized(p, info.t, rayDir, seed, sampler, _impulseDensity, _gp->_cov->splattingKernelRadius(true, 1.0), multiResinfo.x(), true, true).yzw();
-        Vec3f grad_iso_ray_base_high = evaluateNoise1DNormalized(p, info.t, rayDir, seed, sampler, _impulseDensity, _gp->_cov->splattingKernelRadius(true, 1.0), multiResinfo.y(), true, false).yzw();
+        Vec3f grad_iso_ray_base_low = evaluateNoise1DNormalized(p, info.t, rayDir, seed, sampler, _impulseDensity, _gp->_cov->splattingKernelRadius(true, 1.0), multiResinfo.x(), true).yzw();
+        Vec3f grad_iso_ray_base_high = evaluateNoise1DNormalized(p, info.t, rayDir, seed, sampler, _impulseDensity, _gp->_cov->splattingKernelRadius(true, 1.0), multiResinfo.y(), true).yzw();
         grad_constraint_3d = grad_iso_ray_base_low * multiResinfo.z() / multiResinfo.x() + grad_iso_ray_base_high * multiResinfo.w() / multiResinfo.y();
     }
 
