@@ -8,7 +8,7 @@
 
 ~~~powershell
 cmake -S . -B build -DTUNGSTEN_BUILD_LATTICE_CUBIC_TESTS=ON
-cmake --build build --config Release --target lattice_convergence scene_ray_validation --parallel 8
+cmake --build build --config Release --target lattice_convergence sparse_se_convergence scene_ray_validation --parallel 8
 cmake -S bounded-gpis -B build/bounded-gpis-release "-DCMAKE_PROJECT_Tungsten_INCLUDE=$((Get-Location).Path)/tools/surface_compare/bounded_ray_validation.cmake"
 cmake --build build/bounded-gpis-release --config Release --target bounded_ray_validation --parallel 4
 python -B tools/surface_compare/dense_ray_reference_test.py
@@ -37,7 +37,7 @@ python -B tools/surface_compare/ray_report.py plane
 $dragon = 'dragon=outputs/dragon-dyadic-cpu/legacy-41-1024-32/scene.json'
 $cloud = 'cloud=D:/projects/Falcor/build/BoundedSparseMix/tri/cloud-dual-256-64/scene.json'
 $chess = 'chess=D:/projects/Falcor/build/BoundedSparseMix/tri/chess-dual-256-64/scene.json'
-python -B tools/surface_compare/lattice_convergence.py --draws 32768
+python -B tools/surface_compare/lattice_convergence.py --draws 32768 --sparse
 python -B tools/surface_compare/validate_rays.py --scene $dragon --scene $cloud --density 256 --spacing 0.5
 python -B tools/surface_compare/validate_rays.py --scene $chess --density 32 --spacing 0.5
 python -B tools/surface_compare/validate_rays.py --scene $dragon --scene $cloud --scene $chess --stage step-check
@@ -60,6 +60,24 @@ python -B tools/surface_compare/ray_report.py dragon cloud chess
 这里的系数包含 CPU 核支撑、卷积、尺度混合和分段 Hermite 重建。不同层用独立的系数索引。若 \(A(t)\) 的两行是这两个系数向量，离散协方差块为 \(A(t)A(s)^\top\)。与连续核和偏导比较时，每项误差除以两端对应连续标准差的乘积。257 个起点和 5 种点距用于 RMSE。单独的图示点不进入该平均值。步长比例为 2、1、0.5、0.25，另用 5ℓ 支撑半径检查截断影响。
 
 每种核每个步长另取 32768 次 CPU 样本。图中的椭圆表示二维高斯的 95% 等概率区域。抽样误差与系数 Gram 的离散误差分别检查。输出目录为 outputs/gpis-validation/convergence，包含 index.html、可单独使用的 SVG、逐项 CSV、原始 draws.bin 和指标 JSON。
+
+### 平稳 SE 的 Sparse Conv 1D 对照
+
+使用 --sparse 额外生成稀疏卷积对照。若只重新绘图，运行 python -B tools/surface_compare/lattice_convergence.py --sparse --reuse。输出目录中 sparse_se_0.5.svg 默认展示间隔 0.5ℓ，交互页还提供 0.1ℓ、1ℓ 和 2ℓ。sparse_se.csv 同时包含样本统计和解析期望。sparse_se.bin 按每格脉冲数、实现、间隔、场值与沿线导数顺序存储本机端序 float64。
+
+此处固定 σ = ℓ = 1。对同一实现使用相同 RayInfo 在所有位置调用原生 evaluateValue 与 evaluateGradient，取沿射线的梯度分量。使用 UNI、无起点观测，世界坐标 t = 0.84。左列是固定相位 Lattice h = 0.5。其余各列在局部坐标每格均匀抽取 N 个随机位置和独立 ±1 权重，N 依次为 1、3、10、30。局部格宽和支撑半径 R = 3，世界格宽为 3ℓ/√2。各列没有按计算量对齐。
+
+令 \(r=(s-t)/\ell\)，\(a=\max(0,R-|r|/\sqrt{2})\)，\(c=\exp(-r^2/2)\)，\(E=\operatorname{erf}(a)\)。积分时只保留共同支撑，脉冲的轴向导数按 CPU 窗内表达式求值。按场值和轴向导数排列的理论交叉二阶矩为
+
+\[
+ c\begin{pmatrix}
+ E & -rE\\
+ rE & (1-r^2)E-2a\exp(-a^2)/\sqrt{\pi}
+ \end{pmatrix}.
+\]
+
+该矩阵对所有正整数 N 相同。若 \(m_{p,j}\) 是第 j 格一个带符号脉冲对固定位置的未归一化 p 阶矩，独立求和后场值的超额峰度为
+\(\sum_j(m_{4,j}-3m_{2,j}^2)/(N(\sum_j m_{2,j})^2)\)。它随观测位置在格内的相位变化，在本次位置约为 \(-1.508/N\)。有限 N 时，按理论协方差绘制的高斯 95% 椭圆不保证恰好覆盖 95% 的实际样本。实测覆盖率和白化半径的 KS 距离都使用全部样本。
 
 ## 实验二　固定射线重放
 

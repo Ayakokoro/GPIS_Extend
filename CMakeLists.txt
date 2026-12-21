@@ -235,6 +235,8 @@ option(TUNGSTEN_BUILD_LATTICE_CUBIC_TESTS "Build discrete convolution and cubic 
 if (TUNGSTEN_BUILD_LATTICE_CUBIC_TESTS)
     enable_testing()
     add_executable(lattice_convergence EXCLUDE_FROM_ALL tools/surface_compare/lattice_convergence.cpp)
+    add_executable(sparse_se_convergence EXCLUDE_FROM_ALL tools/surface_compare/sparse_se_convergence.cpp)
+    target_link_libraries(sparse_se_convergence PRIVATE ${core_libs})
     add_executable(lattice_gaussian_noise_test tests/LatticeGaussianNoiseTest.cpp)
     add_test(NAME lattice_gaussian_noise COMMAND lattice_gaussian_noise_test)
     add_executable(nonstationary_lattice_noise_test tests/NonstationaryLatticeNoiseTest.cpp)
