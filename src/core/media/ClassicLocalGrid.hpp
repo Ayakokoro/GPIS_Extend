@@ -15,6 +15,8 @@ struct ClassicLocalField {
     PathPtr file;
     std::string sdfName="sdf", densityName="density", alphaName;
     Mat4f transform;
+    // Converts stored scalar field values to world-distance units, independent of placement.
+    double valueScale=1.0;
     int macrocellSize=8;
     int macrocellResolution=0; // Optional fixed number of blocks on each axis.
     void fromJson(JsonPtr field,const Scene &scene,bool allowAlphaGrid=false);
@@ -45,7 +47,8 @@ public:
     };
     ClassicLocalGrid(const std::string &file, const std::string &sdfName,
                      const std::string &densityName, const Mat4f &fieldToWorld, int macrocellSize,
-                     int macrocellResolution=0, const std::string &alphaName="");
+                     int macrocellResolution=0, const std::string &alphaName="",
+                     double valueScale=1.0);
     ~ClassicLocalGrid();
     double density(const Eigen::Vector3d &world) const;
     double alpha(const Eigen::Vector3d &world) const;

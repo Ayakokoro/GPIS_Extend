@@ -29,13 +29,8 @@ void close(double actual, double expected, double tolerance, const char *message
         throw std::runtime_error(message);
     }
 }
-std::shared_ptr<ClassicGlobalMedium> makeMedium(const std::string &mean, const std::string &extra = "",
-        const std::string &material = R"({"force_unit_fresnel":true})", const std::string &type = "classic_global")
+std::shared_ptr<ClassicGlobalMedium> loadMedium(const std::string &json)
 {
-    const std::string json = "{\"type\":\"" + type + R"(","gaussian_process":{
-        "type":"standard","mean":)" + mean + R"(,
-        "covariance":{"type":"squared_exponential","sigma":1,"lengthScale":1}},
-        "material":)" + material + extra + "}";
     JsonDocument document(Path("classic-global-test.json"), json);
     Scene scene;
     auto medium = std::dynamic_pointer_cast<ClassicGlobalMedium>(scene.fetchMedium(document));
@@ -43,6 +38,15 @@ std::shared_ptr<ClassicGlobalMedium> makeMedium(const std::string &mean, const s
     medium->loadResources();
     medium->prepareForRender();
     return medium;
+}
+std::shared_ptr<ClassicGlobalMedium> makeMedium(const std::string &mean, const std::string &extra = "",
+        const std::string &material = R"({"force_unit_fresnel":true})", const std::string &type = "classic_global")
+{
+    const std::string json = "{\"type\":\"" + type + R"(","gaussian_process":{
+        "type":"standard","mean":)" + mean + R"(,
+        "covariance":{"type":"squared_exponential","sigma":1,"lengthScale":1}},
+        "material":)" + material + extra + "}";
+    return loadMedium(json);
 }
 void coefficients()
 {
@@ -250,6 +254,130 @@ void diffuseMaterial()
     }
 }
 #if OPENVDB_AVAILABLE
+void gridNonstationary(const std::filesystem::path &directory)
+{
+    const auto path = directory / "classic-global-parameters.vdb";
+    auto mean = openvdb::FloatGrid::create(0.0f), amp = openvdb::FloatGrid::create(0.0f);
+    mean->setName("mean");
+    amp->setName("variance");
+    auto m = mean->getAccessor(), a = amp->getAccessor();
+    for (int z=0; z<32; ++z) for (int y=0; y<12; ++y) for (int x=0; x<24; ++x) {
+        const openvdb::Coord node(x,y,z);
+        m.setValue(node, (z-12.5f)*0.5f);
+        a.setValue(node, z>=20 ? 0.0f : float(x+4));
+    }
+    openvdb::io::File file(path.string());
+    file.write(openvdb::GridPtrVec{mean,amp}); file.close();
+    auto grid = [&](const std::string &channel) {
+        return R"({"type":"vdb","file":")"+path.generic_string()+R"(","density_name":")"+channel+
+            R"(","emission_name":"","interpolate":"linear","normalize_size":false,"request_sdf":false,
+                 "integration_method":"raymarching","transform":{"scale":0.25}})";
+    };
+    auto make = [&](const std::string &options) {
+        return loadMedium(R"({"type":"classic_global","gaussian_process":{"type":"standard",
+            "mean":{"type":"tabulated","grid":)"+grid("mean")+R"(},
+            "covariance":{"type":"grid_nonstationary","scale":0.00390625,"grid":)"+grid("variance")+R"(,
+              "cov":{"type":"squared_exponential","sigma":0.5,"lengthScale":0.5},
+              "surf_vol_amp_separate":true,"surf_vol_amp_thresh":0.0625,
+              "surf_amp_scale":0.5,"vol_amp_scale":1,"surf_ls_scale":0.25,"vol_ls_scale":0.5}},
+            "material":{"type":"mirror","albedo":1})"+options+"}");
+    };
+    const auto full = make("");
+    const auto tree = make(R"(,"tracking_octree":true)");
+    const auto plain = make(R"(,"tracking_band_mode":"exterior","tracking_octree":false)");
+    const auto shell = make(R"(,"tracking_octree":true,"tracking_band_mode":"two_sided",
+                               "tracking_band_sigma":2.5,"tracking_leaf_size":2)");
+    constexpr double z0=3.125, sigma=12./1024., ell=0.125;
+    const Vec3d center(2.0,1.5,z0), w(0.0,0.0,-1.0);
+    close(full->pointStatistics(center).sigma,sigma,1e-12,"surface amplitude");
+    close(full->pointStatistics(Vec3d(3,1.5,z0)).sigma,16./512.,1e-12,"threshold uses volume amplitude");
+    close(full->extinction(Vec3d(2,1.5,5.5),w),0,0,"zero amplitude in positive exterior is vacuum");
+
+    const auto floored=make(R"(,"grid_sigma_floor":0.015625)");
+    close(floored->pointStatistics(center).sigma,1./64.,1e-12,"floor applied in physical units");
+
+    // x=11.5 in index space straddles the two branches. Interpolate the
+    // classified endpoints and differentiate in world units (4 cells/unit).
+    const Vec3d p(2.875,1.5,z0+1./64.);
+    const double mu=1./32., s=(15./1024.+16./512.)/2, ds=4*(16./512.-15./1024.);
+    const double l=(.125+.25)/2, dl=4*(.25-.125);
+    const auto jet=tree->pointStatistics(p);
+    close(jet.sigma,s,1e-12,"interpolated branch amplitude");
+    close(jet.normalizedMean,mu/s,1e-10,"normalized mean");
+    const Eigen::Vector3d expectedMean(-mu*ds/(s*s),0,2/s);
+    Eigen::Matrix3d expectedCov=Eigen::Matrix3d::Identity()/(l*l);
+    expectedCov(0,0)+=1.5*dl*dl/(l*l);
+    require((jet.gradientMean-expectedMean).norm()<1e-8,"amplitude derivative and world SDF gradient");
+    require((jet.gradientCovariance-expectedCov).norm()<1e-8,"length derivative in conditional covariance");
+    const Eigen::Vector3d wi(0,0,-1), wo(0,0,1);
+    const ClassicGlobal::GaussianNdf expectedNdf(expectedCov);
+    close(tree->phasePdf(p,wi,wo),expectedNdf.phasePdf(expectedMean,wi,wo),1e-8,"grid VNDF at split");
+    close(tree->extinction(p,w),ClassicGlobal::density(mu/s,1)*expectedNdf.projectedArea(expectedMean,wi),
+          1e-8,"grid directional extinction at split");
+
+    const Vec3d outside=center-2*sigma*w, inside=center+2*sigma*w; // +/-4 sigma
+    require(full->extinction(outside,w)>0 && tree->extinction(outside,w)==0 &&
+            plain->extinction(outside,w)==0,"unclipped tail and default exterior pruning");
+    require(tree->extinction(inside,w)>0 && shell->extinction(inside,w)==0,"optional interior truncation");
+    const Vec3d fringe=center-1.375*sigma*w;
+    require(tree->extinction(fringe,w)>0 && shell->extinction(fringe,w)==0,"configurable cutoff");
+    rapidjson::Document doc;
+    const auto saved=shell->toJson(doc.GetAllocator());
+    // Six-decimal serialization of 1/256 would reclassify the threshold node.
+    close(saved["gaussian_process"]["covariance"]["scale"].GetDouble(),1./256.,0,
+          "preserve grid threshold scale");
+    require(saved.HasMember("tracking_octree") && saved["tracking_octree"].GetBool() &&
+            saved.HasMember("tracking_leaf_size") && saved["tracking_leaf_size"].GetInt()==2,
+            "grid traversal options serialized");
+    rapidjson::StringBuffer buffer;
+    rapidjson::Writer<rapidjson::StringBuffer> writer(buffer);
+    saved.Accept(writer);
+    const auto restored=loadMedium(buffer.GetString());
+    close(restored->extinction(p,w),shell->extinction(p,w),1e-8,"grid round trip");
+    require(restored->extinction(inside,w)==0 && restored->extinction(fringe,w)==0,
+            "two-sided cutoff survives round trip");
+
+    // The interior segment has optical depth >1000 before two-sided clipping.
+    // Check traversal as well as point queries so a signed node skip is visible.
+    const Ray interior(Vec3f(2.0f,1.5f,2.5f),Vec3f(0.0f,0.0f,-1.0f),0,.125f);
+    for (const auto &medium : {tree,shell}) {
+        IndependentPathSampler rng(217,false);
+        rng.startPath(0,0);
+        Medium::MediumState state{}; state.reset();
+        MediumSample event{};
+        require(medium->sampleDistance(rng,interior,state,event) && event.exited==(medium==shell),
+                "interior collision retained by exterior-only tree");
+        const float t=medium->transmittance(rng,interior,false,true,&state).x();
+        require(medium==shell ? t==1 : t<1,"interior shadow follows the selected band");
+    }
+
+    // Both +/-0.25 SDF endpoints are outside 3 sigma, but the ray ends
+    // exactly at the interior zero. The one-dimensional hazard integrates
+    // to A/2 * log(Phi(3)/Phi(0)), with A=E[max(2+sigma/ell*N,0)].
+    const Ray ray(Vec3f(2.0f,1.5f,3.5f),Vec3f(0.0f,0.0f,-2.0f),.03125f,.1875f);
+    const double sd=sigma/ell;
+    const double area=std::erfc(-2/std::sqrt(2.*sd*sd))+sd*std::exp(-2/(sd*sd))/std::sqrt(2*Pi);
+    const double expected=std::pow(1./std::erfc(-3/std::sqrt(2.)),area/2);
+    for (const auto &medium : {plain,tree}) {
+        IndependentPathSampler rng(8517,false);
+        int exits=0;
+        double transmission=0;
+        constexpr int count=4096;
+        for (int i=0; i<count; ++i) {
+            rng.startPath(0,i);
+            Medium::MediumState state{}; state.reset();
+            MediumSample event{};
+            require(medium->sampleDistance(rng,ray,state,event),"thin-band sample");
+            require(event.exited || (event.p.z()>=z0 && event.p.z()<=z0+1.5*sigma),
+                    "hit inside the target interval");
+            exits+=event.exited;
+            transmission+=medium->transmittance(rng,ray,false,true,&state).x();
+        }
+        close(double(exits)/count,expected,0.04,"thin-band survival");
+        close(transmission/count,expected,0.04,"thin-band ratio tracking");
+    }
+}
+
 void sdfGrid(const std::filesystem::path &directory)
 {
     std::filesystem::create_directories(directory);
@@ -284,7 +412,9 @@ int main(int argc, char **argv)
         coefficients(); flights(); phase(); mirrorMaterial(); diffuseMaterial();
 #if OPENVDB_AVAILABLE
         openvdb::initialize();
-        sdfGrid(argc > 1 ? std::filesystem::path(argv[1]) : std::filesystem::current_path());
+        const auto directory = argc > 1 ? std::filesystem::path(argv[1]) : std::filesystem::current_path();
+        sdfGrid(directory);
+        gridNonstationary(directory);
 #endif
         std::cout << "classic_global tests passed\n";
         return 0;

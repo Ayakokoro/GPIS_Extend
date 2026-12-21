@@ -8,6 +8,7 @@
         "sdf_grid": "sdf",
         "density_grid": "density",
         "alpha_grid": "alpha",
+        "value_scale": 0.01,
         "transform": {
           "scale": [
             1,

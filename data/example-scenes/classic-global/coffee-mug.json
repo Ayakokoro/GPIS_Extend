@@ -1,0 +1,266 @@
+{
+  "media": [
+    {
+      "name": "gp",
+      "type": "classic_global",
+      "material": {
+        "type": "mirror",
+        "albedo": [
+          0.6,
+          1,
+          1
+        ]
+      },
+      "max_bounces": 1024,
+      "gaussian_process": {
+        "type": "standard",
+        "mean": {
+          "type": "tabulated",
+          "offset": -0.005,
+          "grid": {
+            "type": "vdb",
+            "file": "../../../gpis-scenes/coffee-mug/cup-3.vdb",
+            "density_name": "mean",
+            "normalize_size": false,
+            "integration_method": "raymarching",
+            "transform": {
+              "position": [
+                0.1,
+                0.03,
+                0.1
+              ],
+              "scale": 0.3
+            },
+            "request_gradient": false,
+            "interpolate": "linear",
+            "step_size": 5.0,
+            "request_sdf": false,
+            "emission_name": ""
+          }
+        },
+        "covariance": {
+          "type": "grid_nonstationary",
+          "multiResolutionGrid": true,
+          "surf_vol_amp_separate": true,
+          "surf_vol_amp_thresh": 0.05,
+          "vol_amp_scale": 0.4,
+          "vol_ls_scale": 0.2,
+          "surf_amp_scale": 0.05,
+          "surf_ls_scale": 0.1,
+          "cov": {
+            "type": "squared_exponential",
+            "lengthScale": 0.025,
+            "sigma": 1.0
+          },
+          "grid": {
+            "type": "vdb",
+            "file": "../../../gpis-scenes/coffee-mug/cup-3.vdb",
+            "density_name": "variance",
+            "normalize_size": false,
+            "integration_method": "raymarching",
+            "transform": {
+              "position": [
+                0.1,
+                0.03,
+                0.1
+              ],
+              "scale": 0.3
+            },
+            "interpolate": "linear",
+            "request_sdf": false,
+            "emission_name": ""
+          }
+        }
+      },
+      "tracking_octree": true,
+      "tracking_band_mode": "exterior",
+      "tracking_band_sigma": 3.0,
+      "tracking_leaf_size": 1
+    }
+  ],
+  "bsdfs": [
+    {
+      "name": "desk",
+      "albedo": {
+        "type": "bitmap",
+        "gamma_correct": true,
+        "interpolate": true,
+        "clamp": false,
+        "scale": 1.0,
+        "file": "../../../gpis-scenes/coffee-mug/white-wood-textured-mobile-wallpaper.jpg"
+      },
+      "type": "lambert"
+    },
+    {
+      "name": "frontWall",
+      "albedo": 1,
+      "type": "forward"
+    },
+    {
+      "name": "light",
+      "albedo": 1,
+      "type": "null"
+    },
+    {
+      "name": "forward",
+      "albedo": 1.0,
+      "type": "forward"
+    }
+  ],
+  "primitives": [
+    {
+      "name": "floor",
+      "transform": {
+        "scale": [
+          20,
+          40,
+          20
+        ],
+        "rotation": [
+          0,
+          90,
+          0
+        ],
+        "position": [
+          0,
+          0,
+          0
+        ]
+      },
+      "type": "quad",
+      "bsdf": "desk"
+    },
+    {
+      "name": "frontWall",
+      "transform": {
+        "position": [
+          0,
+          1,
+          1
+        ],
+        "scale": [
+          2,
+          4,
+          2
+        ],
+        "rotation": [
+          0,
+          90,
+          -90
+        ]
+      },
+      "type": "quad",
+      "bsdf": "frontWall"
+    },
+    {
+      "name": "gp_bound_outer",
+      "transform": {
+        "position": [
+          0,
+          1.0,
+          0
+        ],
+        "scale": 1.9
+      },
+      "type": "cube",
+      "bsdf": "forward",
+      "int_medium": "gp"
+    },
+    {
+      "name": "light",
+      "transform": {
+        "position": [
+          0.1,
+          3.98,
+          0.1
+        ],
+        "scale": 0.5
+      },
+      "power": [
+        192,
+        160,
+        120
+      ],
+      "scale": 2.0,
+      "type": "sphere",
+      "bsdf": "light"
+    },
+    {
+      "bump_strength": 1,
+      "transform": {
+        "position": [
+          0,
+          0,
+          1.17369
+        ],
+        "rotation": [
+          20,
+          30,
+          -10
+        ]
+      },
+      "emission": "../../../gpis-scenes/coffee-mug/christmas_photo_studio_07_1k.exr",
+      "scale": 0.8,
+      "type": "infinite_sphere",
+      "sample": true,
+      "bsdf": {
+        "type": "null"
+      }
+    }
+  ],
+  "camera": {
+    "tonemap": "filmic",
+    "resolution": [
+      144,
+      192
+    ],
+    "reconstruction_filter": "tent",
+    "transform": {
+      "position": [
+        0,
+        1.1,
+        3.3
+      ],
+      "look_at": [
+        0.1,
+        1.1,
+        0
+      ],
+      "up": [
+        0,
+        1,
+        0
+      ]
+    },
+    "type": "thinlens",
+    "focus_distance": 3,
+    "aperture_size": 0.05,
+    "fov": 45
+  },
+  "integrator": {
+    "min_bounces": 0,
+    "max_bounces": 20,
+    "enable_consistency_checks": false,
+    "enable_two_sided_shading": true,
+    "type": "path_tracer",
+    "enable_light_sampling": true,
+    "enable_volume_light_sampling": true,
+    "include_surfaces": true,
+    "use_cuda_gpis": false,
+    "wavefront_gpis": false,
+    "independent_path_sampling": true
+  },
+  "renderer": {
+    "output_file": "coffee-mug.png",
+    "hdr_output_file": "coffee-mug.pfm",
+    "overwrite_output_files": true,
+    "enable_resume_render": false,
+    "adaptive_sampling": false,
+    "stratified_sampler": false,
+    "scene_bvh": true,
+    "spp": 16,
+    "spp_step": 4,
+    "timeout": "0",
+    "checkpoint_interval": "0"
+  }
+}

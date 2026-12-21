@@ -1,8 +1,7 @@
-# SDF-only classic_global
+# Classic Global 的场参数与追踪
 
 `classic_global` 将 macrofacet 的 `global_pointwise + generalized_gaussian`
-过程接入 Tungsten 的 `Medium` 接口。直接使用场景均值 SDF；不加载、不生成密度场或
-majorant 网格，不依赖相邻的 macrofacet 工程。当前接入 CPU `path_tracer`，含体积直接光照和 MIS。
+过程接入 Tungsten 的 `Medium` 接口。CPU `path_tracer` 直接在追踪候选点根据均值场和核参数计算方向消光，支持体积直接光照和 MIS，无需预先烘焙消光密度或加载相邻的 macrofacet 工程。
 
 ## 运行示例
 
@@ -20,6 +19,67 @@ ctest --test-dir build -C Release -R "^classic_global" --output-on-failure
 内部三角形不设置 `int_medium`/`ext_medium`，反射后继续留在当前介质。
 渲染器先求最近三角形交点，再把 `ray.farT()` 之前的有限段交给介质采样。
 没有介质事件时到达三角形；反射后以新方向重新计算方向相关消光。
+
+## Coffee Mug 的 grid_nonstationary 与 3σ 八叉树
+
+`data/example-scenes/classic-global/coffee-mug.json` 直接引用
+`gpis-scenes/coffee-mug` 下的 cup-3.vdb、桌面纹理和环境贴图。资产需要在本地存在。
+在仓库根目录执行以下命令即可运行示例。
+
+```powershell
+.\build\Release\tungsten.exe -t 16 -s 41 -r -d outputs/coffee-global data/example-scenes/classic-global/coffee-mug.json
+```
+
+均值使用三线性 VDB SDF。网格核支持各向同性 SE 基核，振幅输入接受 `grid` 或 `variance`。
+均值场格点的位置先转换到世界空间，再按振幅网格自己的变换采样。
+与 Lattice 共用 `GpisGridParameters`，每个可访问均值格点增加两个 float。
+`variance` 通道沿用该场景的振幅约定。令 a 为原网格经 offset 和 scale 换算后的值，
+源场的 `surf_vol_amp_separate` 开启后按格点分区。
+
+| 格点 | σ | ℓ |
+|---|---|---|
+| a < 0.05 | 0.05 a | 0.0025 |
+| a ≥ 0.05 | 0.4 a | 0.005 |
+
+分别对两组格点值插值，在跨越阈值的格内连续过渡。这与每个查询点先插值 a 再分类有差别。
+示例沿用对照试验的统一浅青镜面材质，分区只影响几何核。
+σ 与 μ 保持相同场值单位，ℓ 使用世界空间长度。两者的梯度均由同一插值场解析求出。
+对于单位方向 w，使用标准正态密度 φ 与累积概率 Φ，可写成
+
+```text
+u = μ / σ
+g = (∇μ − u ∇σ) / σ
+B = (I + 1.5 ∇ℓ ∇ℓᵀ) / ℓ²
+Z | F = 0  ~  Normal(g, B)
+σt = φ(u) / Φ(u) E[max(−w·Z, 0)]
+```
+
+非负振幅和严格正的相关长度是必要条件。σ = 0 且 μ > 0 时按真空处理。
+若零振幅与非正均值相遇，高斯消光率可能奇异。可用介质参数 `grid_sigma_floor`
+显式设置正的振幅下限，单位与 σ 一致。默认 0，正下限会改变模型。
+
+### 追踪开关
+
+以下字段放在 `type: classic_global` 所在的介质对象内。
+
+| 字段 | 默认值与含义 |
+|---|---|
+| `tracking_octree` | 默认 false。启用时要求三线性 VDB SDF，支持平稳、程序化和网格核。 |
+| `tracking_band_mode` | 关树默认 `none`，开树默认 `exterior`。关树也可显式指定 `exterior` 或 `two_sided` 验证同一个截断模型。开树与 `none` 互斥。 |
+| `tracking_band_sigma` | 默认 3。必须为正有限数，记作 k。 |
+| `tracking_leaf_size` | 默认 1，允许 1、2、4、8，表示最小跳过立方体的边长，单位是体素。 |
+
+`exterior` 将 u > k 处的消光置零。`two_sided` 还会移除 u < −k 的内区。
+两种截断都引入偏差。特别是 φ(u)/Φ(u) 在负侧并不小，双侧截断可能增加透光。
+k 并非整条路径的误差界。要关闭截断，关闭八叉树并将模式设为 `none` 或省略这两个字段。
+
+八叉树复用 Lattice 的有符号层次索引。节点比较均值上下界与覆盖区域内的 σ 上界。
+外部仅在 μ_min > k σ_max 时整块跳过，双侧模式再允许 μ_max < −k σ_max。
+异号角点不会仅因各自超出 3σ 被当作空体素。叶内继续在候选点执行同一个裁剪判据。
+在保留区间内，射线限制到单个三线性体素，沿线均值为三次多项式。
+其 Bernstein 控制点及差分约束均值与方向导数，结合核参数的角点范围和梯度界构造消光上界。
+必要时二分收紧。各区间共享剩余光学厚度，碰撞使用 delta tracking，阴影使用 ratio tracking。
+`tracking_step` 在这条路径上限制每段的最大世界空间长度，默认自动分段。
 
 ## shaderball-stationary-27 的对应配置
 
@@ -87,7 +147,7 @@ covariance 块与 `statue-sparse-conv-ensemble.json` 的第一组 GP 完全相�
 参数在世界坐标查询，不随 mean 的物体变换移动。示例在 `y<=0`、`y>=0.6` 各自保持端点值。
 区间内部使用解析导数；clamp 外导数为零，端点折面采用外侧零导数约定。
 整个参数场必须严格为正；零振幅、零长度尺度、无穷值或无效渐变区间会在准备阶段报错。
-首版不支持额外的 `aniso` 字段、`rust` / `sandstone` / 双轴乘积噪声、网格参数场。
+`proc_nonstationary` 不支持额外的 `aniso` 字段、`rust` / `sandstone` / 双轴乘积噪声。网格参数使用下述 `grid_nonstationary`。
 `multiResolutionGrid` 保留并可往返保存；它是 sparse-convolution 的采样选项，
 classic_global 直接使用解析 covariance 的局部统计，不构建多分辨率噪声网格。
 
@@ -271,8 +331,7 @@ sigmaT(x,w)= rho(x) * A(x,w)
 使散射权重仅剩材质反射率（导体 Fresnel 或镜面 albedo）。没有跨射线 GP 条件历史。
 
 距离采样使用 delta tracking，阴影透射率使用 ratio tracking。
-每段通过 SDF 的 Lipschitz 上界得到最小均值，再计算密度和消光上界；
-不会用固定步长积分替代碰撞概率，也不会把上界违例截断到 1。
+默认的平稳和程序化核路径通过 SDF 的 Lipschitz 上界得到最小均值，再计算消光上界。网格核以及开启窄带的三线性 SDF 使用下述逐格解析上界。
 `tracking_step` 是世界空间分段长度，默认自动选择，只影响效率。
 透射率很小时使用无偏俄罗斯轮盘。
 
@@ -287,7 +346,7 @@ sigmaT(x,w)= rho(x) * A(x,w)
   分别约束均值变化和实际梯度求值器。不能直接假定变换后的 SDF 梯度长度为 1。
 - 平稳协方差必须可微，且得到有限正场方差与正定梯度协方差。
   已验证 squared-exponential；允许满足上述条件的其他平稳核。
-  非平稳协方差支持上文列出的 `proc_nonstationary` cov/var/ls 配置。
+  非平稳协方差支持上文的 `proc_nonstationary` 和 `grid_nonstationary` 配置。
   不支持 `conditioning_data`、`embed_cov`、其他非平稳核、退化梯度分布或 `volume: true`。
 - 必须有有限介质边界；到无限环境的射线需要先经过包围盒出口。
   VDB 超出采样域沿用已有 Grid 的 clamp 语义，介质的空间范围由包围盒确定。
