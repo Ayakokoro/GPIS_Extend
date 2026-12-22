@@ -585,6 +585,9 @@ bool ClassicGlobalMedium::sampleDistance(PathSampleGenerator &sampler, const Ray
 {
     if (!sampleDistanceEvent(sampler, ray, state, sample)) return false;
     if (!sample.exited) {
+        // Match the per-hit GP tint in GaussianProcessMedium. The phase
+        // function applies the micro-material's reflectance separately.
+        sample.weight = sample.continuedWeight = Vec3f(_mean->color(Vec3d(sample.p)));
         if(hasDiffuseMicroMaterial())
             sample.aniso=vec(sampleVisibleNormal(Vec3d(sample.p),
                             eigen(Vec3d(ray.dir())).normalized(),sampler));
