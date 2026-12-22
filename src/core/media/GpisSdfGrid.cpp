@@ -597,6 +597,31 @@ GpisSdfCubicRay::GpisSdfCubicRay(const GpisSdfGrid &grid,const Eigen::Vector3d &
 void LatticeBandIndex::build(const GpisSdfGrid &grid,double maxSigma,int leaf,
                               const Amplitude &maxInBox,double bandSigma)
 {
+    if (!maxInBox || grid.worldToIndex.determinant()==0.) {
+        buildFromCells(grid,maxSigma,leaf,{},bandSigma);
+        return;
+    }
+    const Eigen::Matrix3d inverse=grid.worldToIndex.inverse();
+    const Eigen::Vector3d unitHalf=inverse.cwiseAbs()*Eigen::Vector3d::Constant(.5);
+    const auto maximum=[&](const Vec3i &first,int width) {
+        // The SDF clamps at the grid faces, but a world-space amplitude can
+        // keep changing outside. Only leaves that contain a clamp need this.
+        for (int a=0;a<3;++a)
+            if (first[a]<=grid.macrocellOrigin[a] || double(first[a])+width>grid.data.clampMax[a])
+                return maxSigma;
+        const Eigen::Vector3d center=inverse*(Eigen::Vector3d(first.x(),first.y(),first.z())+
+            Eigen::Vector3d::Constant(.5*width)-grid.translation);
+        const Eigen::Vector3d half=unitHalf*width;
+        const double eps=1.e-11*(1.+center.cwiseAbs().maxCoeff()+half.maxCoeff());
+        if (!center.allFinite() || !std::isfinite(eps)) return maxSigma;
+        return maxInBox((center-half).array()-eps,(center+half).array()+eps);
+    };
+    buildFromCells(grid,maxSigma,leaf,maximum,bandSigma);
+}
+
+void LatticeBandIndex::buildFromCells(const GpisSdfGrid &grid,double maxSigma,int leaf,
+                                      const CellAmplitude &maxInCells,double bandSigma)
+{
     if (grid.macrocellSize!=8 || grid.parents.empty() ||
         (leaf!=1 && leaf!=2 && leaf!=4 && leaf!=8) ||
         !std::isfinite(maxSigma) || maxSigma<0)
@@ -604,29 +629,17 @@ void LatticeBandIndex::build(const GpisSdfGrid &grid,double maxSigma,int leaf,
     leafSize=leaf;
     const auto dim=grid.macrocellDimensions;
     nodes.assign(grid.macrocells.size(),Node{});
-    // In clamped boundary bricks, the physical coordinates sampled by a
-    // ray may extend beyond the brick. Fall back to the global amplitude.
-    const bool local=bool(maxInBox) && grid.worldToIndex.determinant()!=0.;
-    Eigen::Matrix3d inverse=Eigen::Matrix3d::Identity();
-    if (local) inverse=grid.worldToIndex.inverse();
-    const Eigen::Vector3d half=inverse.cwiseAbs()*Eigen::Vector3d::Constant(4.);
+    const auto amplitude=[&](const Vec3i &first,int width) {
+        const double sigma=maxInCells ? std::min(maxSigma,maxInCells(first,width)) : maxSigma;
+        return std::nextafter(float(sigma),std::numeric_limits<float>::infinity());
+    };
     const double pad=256*std::numeric_limits<double>::epsilon()*std::abs(grid.scale);
     std::size_t count=0;
     for (int z=0;z<dim.z();++z) for (int y=0;y<dim.y();++y) for (int x=0;x<dim.x();++x) {
         const auto i=(std::size_t(z)*dim.y()+y)*dim.x()+x;
         auto &n=nodes[i];
         const auto &m=grid.macrocells[i];
-        double sigma=maxSigma;
-        if (local && x && y && z && x+1<dim.x() && y+1<dim.y() && z+1<dim.z()) {
-            Eigen::Vector3d center;
-            for (int a=0;a<3;++a) center[a]=grid.macrocellOrigin[a]+4;
-            center=inverse*(center+8.*Eigen::Vector3d(x,y,z)-grid.translation);
-            const double eps=1.e-11*(1.+center.cwiseAbs().maxCoeff()+half.maxCoeff());
-            if (center.allFinite() && std::isfinite(eps))
-                sigma=std::min(sigma,maxInBox((center-half).array()-eps,(center+half).array()+eps));
-        }
-        // Rounded upwards before using the same test in the two build passes.
-        n.sigma=std::nextafter(float(sigma),std::numeric_limits<float>::infinity());
+        n.sigma=amplitude(grid.macrocellOrigin+Vec3i(x,y,z)*8,8);
         const double band=bandSigma*n.sigma+pad*(m.maximumNodeMagnitude+std::abs(grid.offset));
         if (m.minimumValue>band) n.index=-8;
         else if (m.maximumValue<-band) n.index=-9;
@@ -667,25 +680,41 @@ void LatticeBandIndex::build(const GpisSdfGrid &grid,double maxSigma,int leaf,
             if (n.index<0) continue;
             Brick &b=bricks[n.index];
             const auto &m=grid.macrocells[i];
-            const double band=bandSigma*n.sigma+pad*(m.maximumNodeMagnitude+std::abs(grid.offset));
+            const double margin=pad*(m.maximumNodeMagnitude+std::abs(grid.offset));
+            const double coarseBand=bandSigma*n.sigma+margin;
             const Vec3i first=grid.macrocellOrigin+Vec3i(x,y,int(z))*8;
             const Vec3i last(int(std::floor(grid.data.clampMax[0]))+1,
                              int(std::floor(grid.data.clampMax[1]))+1,
                              int(std::floor(grid.data.clampMax[2]))+1);
             const auto base=first-grid.data.origin;
-            unsigned char flags[9][9][9];
+            // Adjacent leaves share SDF vertices, but not their sigma bounds.
+            double values[9][9][9];
             for (int k=0;k<=8;++k) for (int j=0;j<=8;++j) for (int a=0;a<=8;++a) {
-                const double value=(grid.at(base.x()+std::min(a,last.x()-first.x()),
+                values[k][j][a]=(grid.at(base.x()+std::min(a,last.x()-first.x()),
                     base.y()+std::min(j,last.y()-first.y()),base.z()+std::min(k,last.z()-first.z()))
                     +grid.offset)*grid.scale;
-                flags[k][j][a]=value>band ? 1 : value<-band ? 2 : 0;
             }
-            for (int k=0;k<8;++k) for (int j=0;j<8;++j) for (int a=0;a<8;++a) {
-                const int code=flags[k][j][a]&flags[k][j][a+1]&flags[k][j+1][a]&flags[k][j+1][a+1]&
-                    flags[k+1][j][a]&flags[k+1][j][a+1]&flags[k+1][j+1][a]&flags[k+1][j+1][a+1];
+            for (int k=0;k<8;k+=leaf) for (int j=0;j<8;j+=leaf) for (int a=0;a<8;a+=leaf) {
+                double lo=values[k][j][a],hi=lo;
+                for (int w=k;w<=k+leaf;++w) for (int v=j;v<=j+leaf;++v)
+                    for (int u=a;u<=a+leaf;++u) {
+                        lo=std::min(lo,values[w][v][u]);
+                        hi=std::max(hi,values[w][v][u]);
+                    }
+                const double distance=std::max(lo,-hi);
+                if (distance<=margin) continue; // Includes all sign changes.
+                // A coarse proof suffices for either sign. Otherwise tighten
+                // the band over this leaf alone, including its shared faces.
+                if (distance<=coarseBand) {
+                    if (!maxInCells) continue;
+                    const double sigma=amplitude(first+Vec3i(a,j,k),leaf);
+                    if (distance<=bandSigma*sigma+margin) continue;
+                }
                 const int octant=(a>>2)+2*(j>>2)+4*(k>>2);
                 const int bit=(a&1)+2*(j&1)+4*(k&1)+4*(a&2)+8*(j&2)+16*(k&2);
-                if (code) b.mask[code-1][octant]|=std::uint64_t(1)<<bit;
+                // A 2^3 leaf occupies a byte, a 4^3 leaf the entire word.
+                const std::uint64_t mask=leaf==4 ? ~std::uint64_t(0) : leaf==2 ? 255u : 1u;
+                b.mask[hi<0][octant]|=mask<<bit;
             }
         }
     });

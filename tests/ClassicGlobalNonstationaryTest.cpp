@@ -138,6 +138,17 @@ void boundsAndFlights() {
         R"({"type":"noise","noise":"front_back","min":0.5,"max":1,"start":-0.8,"end":0.8})");
     auto m=medium(cov); auto k=kernel(cov);
     ClassicGlobal::NonstationaryKernel bound(*k);
+    // A leaf can be long across the ramp. The two extreme Z faces, not
+    // the radius of the enclosing sphere, determine its amplitude range.
+    const Vec3d lo(-4.,-8.,-.2),hi(4.,8.,.1);
+    for (const auto &ramp : {cov,covariance(
+            R"({"type":"noise","noise":"front_back","min":1.2,"max":0.65,"start":-0.8,"end":0.8})","")}) {
+        auto varying=kernel(ramp);
+        ClassicGlobal::NonstationaryKernel test(*varying);
+        const double peak=std::sqrt(std::max(value(*varying,lo,lo),value(*varying,hi,hi)));
+        const double upper=test.maximumSigmaInBox(lo,hi);
+        require(upper>=peak && upper<=peak*(1.+1.e-6),"local amplitude must follow both ramp directions");
+    }
     const double gradientBound=m->meanGradient(Vec3d(0.0)).length();
     for (double z : {-1.4,-0.78,-0.3,0.0,0.4,0.79,1.3}) {
         const Vec3d center(0,0,z); const double radius=0.19, mean=m->meanValue(center);

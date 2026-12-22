@@ -477,12 +477,16 @@ void LatticeCubicGpisMedium::prepareForRender() {
     if (!_prune) return;
     _sdfGrid->buildMacrocells(8,true);
     if (_octree && _threeSigmaPruning) {
-        LatticeBandIndex::Amplitude maximum;
-        if (params && params->maxSigmaGradient>0)
-            maximum=[params](const Vector &lo,const Vector &hi) { return params->sigmaInBox(lo,hi); };
-        if (a.gridModel)
-            maximum=[&a](const Vector &lo,const Vector &hi) { return a.gridModel->sigmaInBox(lo,hi); };
-        a.band.build(*_sdfGrid,a.maxSigma,_leafSize,maximum,_bandSigma);
+        if (a.gridModel) {
+            a.band.buildFromCells(*_sdfGrid,a.maxSigma,_leafSize,[&a](const Vec3i &first,int width) {
+                return a.gridModel->sigmaInCells(first,width);
+            },_bandSigma);
+        } else {
+            LatticeBandIndex::Amplitude maximum;
+            if (params && params->maxSigmaGradient>0)
+                maximum=[params](const Vector &lo,const Vector &hi) { return params->sigmaInBox(lo,hi); };
+            a.band.build(*_sdfGrid,a.maxSigma,_leafSize,maximum,_bandSigma);
+        }
     }
     if (_nodeSigma>0) {
         if (_kernel) a.noiseSlope=stationarySlopeBound(*_kernel);
@@ -655,7 +659,7 @@ std::optional<float> LatticeCubicGpisMedium::traceField(const Model &model,PathS
     if (_prune && _threeSigmaPruning) {
         // This scene-wide cutoff can discard tail crossings, including on
         // conditioned flights. Octree masks use the same multiplier with
-        // the local amplitude envelope for each 8-cell block.
+        // local amplitude bounds at the configured leaf resolution.
         bound=_bandSigma*_acceleration->maxSigma;
         boundEnd=limit;
     }
