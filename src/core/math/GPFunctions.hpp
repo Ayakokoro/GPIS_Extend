@@ -2407,6 +2407,21 @@ namespace Tungsten {
         virtual float getKernelScale(const Vec3f& p) const override;
         virtual float sparseConvNoiseMaxLateralScale() const override;
 
+        const Grid *varianceGrid() const { return _variance.get(); }
+        // The grid stores an amplitude factor. The surface/volume branch is
+        // selected after interpolation, so an interval can need both gains.
+        double sparseConvAmplitudeBound(float lower, float upper) const {
+            const float a = (lower + _offset)*_scale, b = (upper + _offset)*_scale;
+            float gain = 1.f;
+            if (_surfVolAmpSeparate) {
+                gain = std::min(a, b) < _surfVolAmpThresh ? std::abs(_surfAmpScale) : 0.f;
+                if (std::max(a, b) >= _surfVolAmpThresh)
+                    gain = std::max(gain, std::abs(_volAmpScale));
+            }
+            return double(std::max(std::abs(a), std::abs(b))*gain)*
+                   std::abs(_stationaryCov->sparseConvNoiseAmplitude());
+        }
+
     private:
         virtual FloatD cov(Vec3Diff a, Vec3Diff b) const override;
         virtual FloatDD cov(Vec3DD a, Vec3DD b) const override;

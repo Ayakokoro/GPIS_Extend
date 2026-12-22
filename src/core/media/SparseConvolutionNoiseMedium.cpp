@@ -1,11 +1,17 @@
 #include "SparseConvolutionNoiseMedium.hpp"
 #include "GpRayBatchBackend.hpp"
+#include "GpisSdfCubicRay.hpp"
+#include "GpisSdfGrid.hpp"
+#if OPENVDB_AVAILABLE
+#include "LatticeNonstationaryParameters.hpp"
+#endif
 #include "WeightSpaceGaussianProcessMedium.hpp"
 
 #include <cfloat>
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
+#include <optional>
 
 #include "sampling/PathSampleGenerator.hpp"
 #include "sampling/UniformPathSampler.hpp"
@@ -19,11 +25,73 @@
 #include "io/Scene.hpp"
 
 namespace Tungsten {
+#if OPENVDB_AVAILABLE
+    struct SparseConvBand {
+        GpisSdfGrid mean;
+        LatticeBandIndex index;
+
+        // The mean and variance channels can have different transforms and
+        // clamps. Bound the raw trilinear samples on the variance grid before
+        // applying its discontinuous surface/volume amplitude mapping.
+        void buildVarying(const GridNonstationaryCovariance &cov, int leaf, double width) {
+            const auto *grid = dynamic_cast<const VdbGrid *>(cov.varianceGrid());
+            VdbGrid::DenseDensity raw;
+            if (!grid || !grid->exportLinearDensity(raw))
+                throw std::invalid_argument("sparse_conv_noise pruning requires a linear VDB variance grid");
+            using V = Eigen::Vector3d;
+            Eigen::Matrix3d transform;
+            V offset;
+            for (int i=0; i<3; ++i) {
+                offset[i] = raw.worldToIndex(i,3);
+                for (int j=0; j<3; ++j)
+                    transform(i,j) = raw.worldToIndex(i,j);
+            }
+            if (!transform.allFinite() || !offset.allFinite())
+                throw std::invalid_argument("sparse_conv_noise pruning requires a finite variance transform");
+            auto bound = [&](float lo, float hi) {
+                const float pad = 16*FLT_EPSILON*std::max(std::abs(lo),std::abs(hi));
+                return cov.sparseConvAmplitudeBound(lo-pad, hi+pad);
+            };
+            float minimum = FLT_MAX, maximum = -FLT_MAX;
+            for (float value : raw.values) {
+                if (!std::isfinite(value))
+                    throw std::invalid_argument("non-finite sparse_conv_noise variance grid");
+                minimum = std::min(minimum,value);
+                maximum = std::max(maximum,value);
+            }
+            const double global = bound(minimum,maximum);
+            index.build(mean,global,leaf,[&](const V &lo,const V &hi) {
+                const V center = transform*(0.5*(lo+hi))+offset;
+                const V half = transform.cwiseAbs()*(0.5*(hi-lo));
+                // The renderer transforms positions in float before sampling.
+                const V pad = 16*FLT_EPSILON*(transform.cwiseAbs()*lo.cwiseAbs().cwiseMax(hi.cwiseAbs())
+                                             +offset.cwiseAbs()+V::Ones());
+                if (!center.allFinite() || !half.allFinite() || !pad.allFinite()) return global;
+                int a[3], b[3];
+                for (int k=0; k<3; ++k) {
+                    const double low=raw.clampMin[k], high=raw.clampMax[k];
+                    a[k]=int(std::floor(std::clamp(center[k]-half[k]-pad[k],low,high)))-raw.origin[k];
+                    b[k]=int(std::ceil(std::clamp(center[k]+half[k]+pad[k],low,high)))-raw.origin[k];
+                }
+                float lower=FLT_MAX,upper=-FLT_MAX;
+                for (int z=a[2]; z<=b[2]; ++z) for (int y=a[1]; y<=b[1]; ++y) {
+                    const auto *row=raw.values.data()+(size_t(z)*raw.dimensions.y()+y)*raw.dimensions.x();
+                    for (int x=a[0]; x<=b[0]; ++x) {
+                        lower=std::min(lower,row[x]);
+                        upper=std::max(upper,row[x]);
+                    }
+                }
+                return bound(lower,upper);
+            },width);
+        }
+    };
+#endif
+
     namespace {
     struct GpisCpuProfile {
         bool enabled;
         std::atomic<std::uint64_t> conditioningNs{0}, gradientNs{0}, marchingNs{0};
-        std::atomic<std::uint64_t> marchingCalls{0}, steps{0};
+        std::atomic<std::uint64_t> marchingCalls{0}, steps{0}, skippedSteps{0};
         GpisCpuProfile() {
             const char *flag = std::getenv("TUNGSTEN_GPIS_PROFILE");
             enabled = flag && std::string(flag) == "1";
@@ -33,7 +101,8 @@ namespace Tungsten {
                 std::cout << "GPIS CPU profile (sum of worker times): conditioning_ms="
                           << conditioningNs.load()*1e-6 << ", gradient_ms=" << gradientNs.load()*1e-6
                           << ", marching_ms=" << marchingNs.load()*1e-6
-                          << ", marching_calls=" << marchingCalls << ", steps=" << steps << '\n';
+                          << ", marching_calls=" << marchingCalls << ", steps=" << steps
+                          << ", skipped_steps=" << skippedSteps << '\n';
         }
     };
     GpisCpuProfile &cpuProfile() { static GpisCpuProfile profile; return profile; }
@@ -115,6 +184,21 @@ namespace Tungsten {
         value.getField("1D_gradient_correlationXY", _correlationXY);
         value.getField("surf_vol_phase_separate", _surfVolPhaseSeparate);
         value.getField("surf_vol_phase_amp_thresh", _surfVolPhaseAmpThresh);
+        value.getField("geometry_pruning", _geometryPruning);
+        std::string mode = "three_sigma";
+        value.getField("geometry_pruning_mode", mode);
+        value.getField("lattice_leaf_size", _leafSize);
+        value.getField("lattice_band_sigma", _bandSigma);
+        if (_geometryPruning) {
+            if (mode != "three_sigma")
+                value.parseError("sparse_conv_noise supports only three_sigma geometry pruning");
+            if (_leafSize!=1 && _leafSize!=2 && _leafSize!=4 && _leafSize!=8)
+                value.parseError("lattice_leaf_size must be 1, 2, 4 or 8");
+            if (!std::isfinite(_bandSigma) || _bandSigma<=0)
+                value.parseError("lattice_band_sigma must be finite and positive");
+            if (!std::isfinite(_rayMarchStepSize) || _rayMarchStepSize<=0 || !_rayMarchMinStep)
+                value.parseError("sparse_conv_noise pruning requires positive step_size and min_step");
+        }
     }
 
     rapidjson::Value SparseConvolutionNoiseMedium::toJson(Allocator& allocator) const
@@ -132,7 +216,54 @@ namespace Tungsten {
                            "1D_gradient_correlationXY", _correlationXY,
                            "surf_vol_phase_separate", _surfVolPhaseSeparate,
                            "surf_vol_phase_amp_thresh", _surfVolPhaseAmpThresh,
+                           "geometry_pruning", _geometryPruning,
+                           "geometry_pruning_mode", "three_sigma",
+                           "lattice_leaf_size", _leafSize,
+                           "lattice_band_sigma", _bandSigma,
         };
+    }
+
+    void SparseConvolutionNoiseMedium::prepareForRender() {
+        GaussianProcessMedium::prepareForRender();
+        _band.reset();
+        if (!_geometryPruning) return;
+#if OPENVDB_AVAILABLE
+        auto gp = std::dynamic_pointer_cast<GaussianProcess>(_gp);
+        if (_intersectMethod!=GPIntersectMethod::GPDiscrete || !gp || gp->_mean_additional ||
+            !gp->_globalCondPs.empty() || gp->_embedCov)
+            throw std::invalid_argument("sparse_conv_noise pruning requires one standard GP with gp_discrete");
+        auto mean = std::dynamic_pointer_cast<TabulatedMean>(gp->_mean);
+        auto grid = mean ? std::dynamic_pointer_cast<VdbGrid>(mean->grid()) : nullptr;
+        if (!grid || mean->isVolume())
+            throw std::invalid_argument("sparse_conv_noise pruning requires a linear VDB mean");
+        auto band = std::make_shared<SparseConvBand>();
+        band->mean.initialize(*mean,*grid);
+        band->mean.buildMacrocells(8,true);
+        if (const auto *cov=dynamic_cast<const GridNonstationaryCovariance *>(gp->_cov.get())) {
+            band->buildVarying(*cov,_leafSize,_bandSigma);
+        } else if (const auto *proc=dynamic_cast<const ProceduralNonstationaryCovariance *>(gp->_cov.get())) {
+            const LatticeNonstationaryParameters parameters(*proc);
+            LatticeBandIndex::Amplitude maximum;
+            if (parameters.maxSigmaGradient>0) {
+                maximum=[&parameters](const Eigen::Vector3d &lo,const Eigen::Vector3d &hi) {
+                    // Sparse convolution evaluates the ramp at float world positions.
+                    return parameters.sigmaInBox(lo.cast<float>().cast<double>(),
+                                                 hi.cast<float>().cast<double>());
+                };
+            }
+            band->index.build(band->mean,parameters.maxSigma,_leafSize,maximum,_bandSigma);
+        } else if (const auto *se=dynamic_cast<const SquaredExponentialCovariance *>(gp->_cov.get())) {
+            band->index.build(band->mean,se->sparseConvNoiseAmplitude(),_leafSize,{},_bandSigma);
+        } else {
+            throw std::invalid_argument("sparse_conv_noise pruning requires grid_nonstationary, proc_nonstationary or squared_exponential");
+        }
+        // skipBand only reads the grid layout and macrocells. Actual field
+        // samples still use the original VDB, so drop the dense build copy.
+        std::vector<float>().swap(band->mean.data.values);
+        _band=std::move(band);
+#else
+        throw std::invalid_argument("sparse_conv_noise pruning requires OpenVDB");
+#endif
     }
 
     bool SparseConvolutionNoiseMedium::sampleGradient(PathSampleGenerator& sampler, const Ray& ray,
@@ -147,7 +278,7 @@ namespace Tungsten {
 
     bool SparseConvolutionNoiseMedium::se1DGpuBatchConfig(Se1DGpBatchConfig &config) const {
 #if OPENVDB_AVAILABLE
-        if (_intersectMethod != GPIntersectMethod::GPDiscrete ||
+        if (_geometryPruning || _intersectMethod != GPIntersectMethod::GPDiscrete ||
             _ctxt != GPCorrelationContext::RenewalPlus || !_1DSampling ||
             _1DsamplingScheme != SparseConv1DSamplingScheme::UNI ||
             _correlationXY || _useSingleRealization || _surfVolPhaseSeparate ||
@@ -296,8 +427,48 @@ namespace Tungsten {
         int sign0 = f0 < 0 ? -1 : 1;
         double pf = f0;
         t = ray.nearT() + step_size * prepared.request.jitter;
+#if OPENVDB_AVAILABLE
+        std::optional<GpisSdfCubicRay> geometry;
+        if (_band)
+            geometry.emplace(_band->mean, to_eigen3d(p), to_eigen3d(rd));
+        double replayUntil = t;
+#endif
         // Perform ray marching (with equal step size) to find the first zero-crossing
         while (t < ray.farT()) {
+#if OPENVDB_AVAILABLE
+            // The first jittered sample sets the sign on continued rays.
+            // Skip only same-sign runs, including on shadow and conditioned rays.
+            if (geometry && step > 0 && t >= replayUntil) {
+                double next = t, last = t;
+                int count = 0;
+                while (next < ray.farT()) {
+                    const double end = geometry->skipBand(next,ray.farT(),_band->index,sign0 < 0);
+                    if (!(end > next)) break;
+                    // Match the unpruned sequence of additions exactly.
+                    do {
+                        last = next;
+                        next += step_size;
+                        ++count;
+                        if (!(next > last))
+                            throw std::runtime_error("sparse_conv_noise ray step does not advance");
+                    } while (next < end);
+                }
+                if (count > 1) {
+                    // Always use an actual field value for the left root bracket.
+                    const double previous = noise.evaluateValue(Vec3f(p + last * rd), last,
+                            ray.dir(), state.info, uniformSampler, GPId);
+                    if ((previous < 0) == (sign0 < 0)) {
+                        pf = previous;
+                        t = next;
+                        ++step;
+                        if (timer.profile.enabled) timer.profile.skippedSteps += count-1;
+                        continue;
+                    }
+                    // A tail event reached the exit. Replay the entire run.
+                    replayUntil = next;
+                }
+            }
+#endif
             step ++;
             auto p_c = p + t * rd;
             double f_c = noise.evaluateValue(Vec3f(p_c), t, ray.dir(), state.info, uniformSampler, GPId);

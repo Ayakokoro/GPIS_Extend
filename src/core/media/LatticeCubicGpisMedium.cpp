@@ -913,6 +913,8 @@ bool LatticeCubicGpisMedium::sampleDistance(PathSampleGenerator &sampler,const R
     sample.exited=!hit;
     sample.t=hit.value_or(ray.farT());
     sample.continuedT=sample.t;
+    if (sample.eventContext)
+        sample.weight=sample.continuedWeight=Vec3f(_mean->color(Vec3d(sample.p)));
     return sample.exited || bool(sample.eventContext);
 }
 

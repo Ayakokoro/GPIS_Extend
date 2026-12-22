@@ -9,6 +9,7 @@ namespace Tungsten {
 
     class GaussianProcess;
     class VdbGrid;
+    struct SparseConvBand;
 
     struct Se1DGpBatchConfig {
         std::shared_ptr<VdbGrid> meanGrid;
@@ -57,6 +58,11 @@ namespace Tungsten {
         bool _surfVolPhaseSeparate;
         float _surfVolPhaseAmpThresh;
 
+        bool _geometryPruning = false;
+        int _leafSize = 1;
+        float _bandSigma = 3.f;
+        std::shared_ptr<const SparseConvBand> _band;
+
     public:
 
         SparseConvolutionNoiseMedium();
@@ -70,6 +76,7 @@ namespace Tungsten {
 
         virtual void fromJson(JsonPtr value, const Scene &scene) override;
         virtual rapidjson::Value toJson(Allocator &allocator) const override;
+        void prepareForRender() override;
 
         virtual bool sampleGradient(PathSampleGenerator& sampler, const Ray& ray, const Vec3d& isect_p, const float& isect_t, MediumState& state, Vec3d& grad) const override;
 
