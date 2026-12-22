@@ -186,6 +186,7 @@ class NonstationaryLatticeGaussianRay : private LatticeGaussianSamples {
         // still need the amplitude partial derivative on a ramp plane.
         if (p.sigma==0 && p.sigmaSlope==0 && p.valid() && std::abs(t/_kernel.spacing)<0x1p52)
             return {};
+        if (evaluationCounter) ++*evaluationCounter;
         Endpoint e;
         // Variable-width kernels can expand at either side of the active
         // window. Include the possible extra tap at either support edge.
@@ -200,6 +201,9 @@ class NonstationaryLatticeGaussianRay : private LatticeGaussianSamples {
         return e;
     }
 public:
+    // Per-worker profiling, shared by copies of a flight. Count only actual
+    // axial convolutions, after the endpoint cache and zero-amplitude checks.
+    inline static thread_local std::uint64_t *evaluationCounter=nullptr;
     NonstationaryLatticeGaussianRay(const NonstationaryLatticeGaussianKernel &kernel,std::uint32_t seed)
         : LatticeGaussianSamples(seed), _kernel(kernel) {}
 
@@ -292,9 +296,13 @@ public:
 
     std::array<double,4> segment(double lo,double hi,const LatticeNoiseParameters &left,
                                 const LatticeNoiseParameters &right) const {
-        const auto a=evaluate(lo,left), b=evaluate(hi,right);
-        const double width=hi-lo, da=width*a.slope, db=width*b.slope, delta=b.value-a.value;
-        return {a.value,da,3*delta-2*da-db,da+db-2*delta};
+        return segmentFromLeft(lo,hi,knot(lo,left),right);
+    }
+    std::array<double,4> segmentFromLeft(double lo,double hi,const std::array<double,2> &a,
+                                        const LatticeNoiseParameters &right) const {
+        const auto b=evaluate(hi,right);
+        const double width=hi-lo, da=width*a[1], db=width*b.slope, delta=b.value-a[0];
+        return {a[0],da,3*delta-2*da-db,da+db-2*delta};
     }
 };
 

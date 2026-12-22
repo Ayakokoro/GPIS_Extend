@@ -207,7 +207,68 @@ static void checkAdaptive(GpisSdfGrid &grid)
                 previous=end;
             }
             require(previous==t,"steep noise must disable this skip");
+            // The anchored test must also account for the decline of the
+            // mean *after* t. The noise anchor here is at 0, not t.
+            for (double slope : {0.,0.25,1.,4.,100.}) {
+                GpisSdfCubicRay::MeanPiece cached;
+                cached.limit=.125;
+                const double end=ray.skipBeforeEndpoint(t,limit,up,0.,field-mean,.25,.125,slope,nullptr,&cached);
+                const double uncached=ray.skipBeforeEndpoint(t,limit,up,0.,field-mean,.25,.125,slope);
+                require(end==uncached,"cached mean changed the anchor test");
+                if (cached.end>t) {
+                    std::array<double,4> expected;
+                    const double cut=ray.polynomial(t,.125,expected);
+                    require(cut==cached.end && expected==cached.c,"stale mean after prediction");
+                }
+                require(end==t || (end>=.25 && end<=limit && end*8==std::floor(end*8)),
+                        "early jump off lattice");
+                if (slope==0.) require(end>ray.cellEnd(t),"early jump missed the sloping cell");
+                if (slope==100.) require(end==t,"early jump ignored high slope");
+                if (end>t) for (int i=0;i<=128;++i) {
+                    const double s=t+(end-t)*i/128;
+                    const double f=grid.evaluateValue(o+s*w)+(field-mean)-side*slope*s;
+                    require(side*f>0,"early jump crossed a sloping field");
+                }
+            }
         }
+    }
+}
+// The early test can start inside a piece but must land on a knot.
+static void checkUnified(GpisSdfGrid &grid)
+{
+    grid.scale=1.;
+    grid.offset=0.;
+    std::fill(grid.data.values.begin(),grid.data.values.end(),0.f);
+    grid.initializeMagnitudeBounds();
+    grid.buildMacrocells(8,true);
+    const V o=grid.worldToIndex.inverse()*(V(0.08,5,7)-grid.translation);
+    const V v=grid.worldToIndex.inverse()*V(1.,0.,0.);
+    const double inf=std::numeric_limits<double>::infinity();
+    for (bool up : {false,true}) {
+        const double t=0.03125, h=0.125, sign=up ? -1. : 1.;
+        GpisSdfCubicRay ray(grid,o,v);
+        // A full Hermite piece can overshoot by (5 sqrt(10)-14)/27.
+        // Test from a voxel face inside the first interval. Dropping the
+        // offset t-a or using the face value as a new knot fails here.
+        auto early=[&](double left,double cap,double rate,double anchor=0.) {
+            return ray.skipBeforeEndpoint(t,cap,up,anchor,sign*left,2*h,h,rate);
+        };
+        require(early(2.0670*h,3.,1.)==t,"left-anchor overshoot guard failed");
+        require(early(2.0672*h,3.,1.)==2*h,"early skip missed a valid knot");
+        require(early(2.*h,3.,1.,t)==2*h,"parameter cut must reset the anchor");
+        require(early(2.*h,3.,1.)==t,"partial interval consumed no margin");
+        require(early(.4,3.,1.)==3*h,"early skip failed inside a voxel");
+        require(early(1.27,3.,1.)==10*h,"early skip failed across voxels");
+        require(early(1.,.6,0.)==4*h,"truncated ray end used as a knot");
+        require(early(1.,.24,0.)==t,"short tail reached no useful knot");
+        require(early(-1.,3.,1.)==t && early(1.,3.,inf)==t,"invalid early bound");
+        require(ray.skipBeforeEndpoint(0.,3.,up,0.,sign*.4,2*h,h,1.)==3*h,
+                "early skip failed at a knot");
+        GpisSdfCubicRay::SlopeFactors factors;
+        factors[0].assign(grid.macrocells.size(),.5);
+        factors[1].assign(grid.parents.size(),.5);
+        require(ray.skipBeforeEndpoint(t,3.,up,0.,sign*.4,2*h,h,2.,&factors)==3*h,
+                "early skip ignored local slope factor");
     }
 }
 #endif
@@ -244,6 +305,7 @@ int main()
     checkBand(grid);
     checkLocalBand();
     checkAdaptive(grid);
+    checkUnified(grid);
     std::cout<<"SDF ray cubics, clamp/face traversal, signed band and adaptive skips passed\n";
 #endif
     return 0;

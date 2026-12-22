@@ -25,15 +25,21 @@ inline void addRestricted(Cubic &c, const Cubic &p, double offset, double scale)
     c[3] += scale*scale*scale*p[3];
 }
 
+// Furthest stage reached, for optional profiling of actual root work.
+enum class Stage { Bezier, Monotone, Refinement };
+
 // Find the first positive-to-negative transition in [0,1). At a shared
 // endpoint defer the decision until the sign on the right is available.
 // Visibility-only rays can stop at the first certified monotone bracket.
 // In that case root is unused and is not a refined distance.
-inline bool first(const Cubic &c, bool &positiveOnLeft, double &root, bool visibilityOnly=false) {
+inline bool first(const Cubic &c, bool &positiveOnLeft, double &root, bool visibilityOnly=false,
+                  Stage *stage=nullptr) {
+    if (stage) *stage=Stage::Bezier;
     const double end=value(c,1);
     const double b1=c[0]+c[1]/3, b2=c[0]+(2*c[1]+c[2])/3;
     if (std::min({c[0],b1,b2,end})>0) { positiveOnLeft=true; return false; }
     if (std::max({c[0],b1,b2,end})<0) { positiveOnLeft=false; return false; }
+    if (stage) *stage=Stage::Monotone;
     double knots[3];
     int count=0;
     auto insert=[&](double x) { if (x>0 && x<1) knots[count++]=x; };
@@ -66,6 +72,7 @@ inline bool first(const Cubic &c, bool &positiveOnLeft, double &root, bool visib
             if (left==0 || visibilityOnly) { root=lo; return true; }
             // Monotone bracket, ordinary precision. Newton is fast for simple
             // roots; a midpoint step also handles a small/zero derivative.
+            if (stage) *stage=Stage::Refinement;
             double x=lo+(hi-lo)*(left/(left-right));
             for (int j=0; j<28; ++j) {
                 const double f=value(c,x);

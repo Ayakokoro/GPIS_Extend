@@ -836,6 +836,60 @@ double GpisSdfCubicRay::lastFace(double target) const
     return t;
 }
 
+double GpisSdfCubicRay::skipBeforeEndpoint(double begin,double limit,bool negative,double anchor,double left,
+                                           double firstKnot,double spacing,double statisticalSlope,
+                                           const SlopeFactors *factors,MeanPiece *reuse)
+{
+    if (!_grid.macrocellSize || !(spacing>0. && anchor<=begin && firstKnot>begin && firstKnot<=limit) ||
+        !(statisticalSlope>=0.) || !std::isfinite(statisticalSlope) || !std::isfinite(left)) return begin;
+    // With both one-sided slopes and the secant bounded by M, the largest
+    // excursion from a piece's left value is Mh * max(u+2u^2-2u^3).
+    // That maximum is 1+(5 sqrt(10)-14)/27. Sum completed secants and
+    // pay the overshoot once. 0.0671 rounds up, including knot-time error.
+    const double offset=(begin-anchor)+.0671*spacing;
+    const double noise=negative ? -left : left;
+    double best=begin,mean=0.;
+    bool haveMean=false;
+    for (int level=_grid.parents.empty()?0:1;level>=0;--level) {
+        const auto &b=block(begin,level);
+        const double stop=std::min(limit,b.end);
+        if (stop<firstKnot || stop<=best) continue;
+        const double rate=statisticalSlope*(factors ? (*factors)[level][b.index] : 1.);
+        if (!(rate>=0.) || !std::isfinite(rate)) continue;
+        const double pad=1.e-10*(std::abs(left)+std::abs(b.lower)+std::abs(b.upper));
+        const double slack=noise-rate*offset-pad;
+        // Invert max(mu_min,mu(t)-L*d)+slack > M*d in oriented coordinates.
+        // Try the node floor first. Defer the voxel read until the other
+        // branch can reach a useful knot and improve the current distance.
+        const double floor=negative ? -b.upper : b.lower;
+        const double ceiling=negative ? -b.lower : b.upper;
+        const auto extend=[&](double value,double slope) {
+            if (value>0.)
+                best=std::max(best,slope==0. ? stop : std::min(stop,begin+.999999*value/slope));
+        };
+        extend(floor+slack,rate);
+        const double slope=rate+b.decrease[negative];
+        if (best<stop && ceiling+slack>slope*(std::max(firstKnot,best)-begin)) {
+            if (!haveMean) {
+                std::array<double,4> scratch;
+                auto &c=reuse ? reuse->c : scratch;
+                const double end=polynomial(begin,reuse ? reuse->limit : stop,c);
+                if (reuse) reuse->end=end;
+                mean=negative ? -c[0] : c[0];
+                haveMean=true;
+            }
+            extend(mean+slack,slope);
+        }
+        if (best>=stop) break;
+    }
+    // A truncated tail or voxel face need not end a Hermite piece. Never
+    // apply the complete-piece bound there or change the lattice phase.
+    if (best<firstKnot) return begin;
+    const double i=std::floor(best/spacing);
+    const double knot=i*spacing>best ? (i-1.)*spacing : i*spacing;
+    return std::max(firstKnot,knot);
+}
+
 double GpisSdfCubicRay::skipAdaptive(double begin,double limit,bool negative,double mean,double field,
                                    double realizedSlope,double pieceEnd,double statisticalSlope,
                                    const SlopeFactors *factors)

@@ -70,6 +70,17 @@ public:
     // Slopes are nonnegative upper bounds for decreases of the oriented
     // noise: realized within the cached piece, statistical past its end.
     using SlopeFactors=std::array<std::vector<double>,2>;
+    // A failed early test may already have restricted the mean to the
+    // current segment. The caller supplies its right cut in limit.
+    struct MeanPiece {
+        double limit=0.,end=0.;
+        std::array<double,4> c;
+    };
+    // Only the outgoing noise at anchor is known. firstKnot is the first
+    // original lattice knot strictly beyond the as-yet unbuilt piece.
+    double skipBeforeEndpoint(double begin,double limit,bool negative,double anchor,double left,
+                              double firstKnot,double spacing,double statisticalSlope,
+                              const SlopeFactors *factors=nullptr,MeanPiece *reuse=nullptr);
     double skipAdaptive(double begin,double limit,bool negative,double mean,double field,
                         double realizedSlope,double pieceEnd,double statisticalSlope,
                         const SlopeFactors *factors=nullptr);

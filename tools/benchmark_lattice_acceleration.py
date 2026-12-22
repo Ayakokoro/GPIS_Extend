@@ -27,6 +27,17 @@ linear interpolation and the original grid_nonstationary covariance scales.
 Its GP material is the primary mirror throughout, omitting the alternate
 volume phase. Statue similarly uses constant GP materials.
 
+Use --modes octree nodes unified to compare the signed band, the original
+node and knot tests, and the single-level joint test. All three share the
+same band and lattice spacing. Unified predicts only before the right
+endpoint. The legacy node and 4/2 predictors are separate baselines.
+early_interior_knots excludes the landing knot. early_partial_jumps counts
+jumps launched inside a piece. nonstationary_axial_convolutions counts
+endpoint cache misses that evaluate a nonzero stencil.
+tested_cubics counts intervals reaching total-field assembly. bezier_tests
+counts calls to first(), bezier_rejections counts same-sign control hulls,
+and root_refinements counts brackets entering Newton/bisection.
+
 The timer printed by Tungsten excludes scene preparation. wall_s includes
 startup, preprocessing and output. Compare times only within a case. PFM
 errors are differences of paired linear RGB images, not per-ray hit errors.
@@ -57,7 +68,8 @@ CASES = {
     "chess-set": "chess-set/chess-set-sparse-conv-ensemble.json",
     "coffee-mug": "coffee-mug/coffee-mug-ensemble-average.json",
 }
-MODES = ("off", "legacy", "octree", "nodes", "adaptive", "both", "conservative")
+DEFAULT_MODES = ("off", "legacy", "octree", "nodes", "adaptive", "both")
+MODES = DEFAULT_MODES + ("conservative", "unified")
 COPPER = {
     "type": "conductor",
     "eta": [0.200437697, 0.9240334304, 1.1022119527],
@@ -77,9 +89,10 @@ def flags(mode, args):
         geometry_pruning_mode="conservative" if mode in ("off", "conservative") else "three_sigma",
         lattice_band_sigma=args.band_sigma,
         lattice_leaf_size=args.leaf_size,
-        lattice_octree=mode in ("octree", "nodes", "adaptive", "both"),
-        lattice_node_sigma=6.0 if mode in ("nodes", "both") else 0.0,
+        lattice_octree=mode in ("octree", "nodes", "adaptive", "both", "unified"),
+        lattice_node_sigma=6.0 if mode in ("nodes", "both", "unified") else 0.0,
         lattice_adaptive_steps=4 if mode in ("adaptive", "both") else 0,
+        lattice_unified_skip=mode == "unified",
     )
 
 
@@ -426,7 +439,7 @@ def main():
     p.add_argument("--spp", type=int, default=2)
     p.add_argument("--threads", type=int, default=16)
     p.add_argument("--seeds", nargs="+", type=int, default=[41, 73, 137])
-    p.add_argument("--modes", nargs="+", choices=MODES, default=list(MODES[:-1]))
+    p.add_argument("--modes", nargs="+", choices=MODES, default=list(DEFAULT_MODES))
     p.add_argument("--band-sigma", type=float, default=3.0)
     p.add_argument("--leaf-size", type=int, choices=(1, 2, 4, 8), default=1)
     p.add_argument("--two-level", action="store_true", help="Use procedural two-level kernels with off/legacy/octree/nodes.")
@@ -444,8 +457,8 @@ def main():
     if args.dyadic:
         args.two_level = True
     if args.two_level and (set(args.cases) - {"dragon", "statue", "chess-set", "native-varying"} or
-                           set(args.modes) & {"adaptive", "both"}):
-        p.error("use --two-level with procedural cases and without adaptive/both")
+                           set(args.modes) & {"adaptive", "both", "unified"}):
+        p.error("use --two-level with procedural cases and without adaptive/both/unified")
     if min(args.width, args.threads, args.spp) < 1 or not 0 < args.short_ell < float("inf"):
         p.error("width, threads, spp and short-ell must be positive and finite")
     if any(s < 0 or s > 2147483647 for s in args.seeds):
