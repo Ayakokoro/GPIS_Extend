@@ -9,6 +9,8 @@ namespace Tungsten {
 struct VaryingLatticeModel;
 struct TwoLevelLatticeModel;
 struct LatticeAcceleration;
+class LatticeMaterialIds;
+class LatticeBsdfPhase;
 
 class LatticeCubicGpisMedium final : public ClassicGlobalMedium {
     float _spacingInEll=0.5f, _radiusInEll=3.0f;
@@ -26,6 +28,8 @@ class LatticeCubicGpisMedium final : public ClassicGlobalMedium {
     std::unique_ptr<VaryingLatticeModel> _varying;
     std::unique_ptr<TwoLevelLatticeModel> _twoLevel;
     std::shared_ptr<PhaseFunction> _deltaPhase;
+    std::vector<std::shared_ptr<LatticeBsdfPhase>> _bsdfPhases;
+    std::unique_ptr<LatticeMaterialIds> _materialIds;
 
     std::optional<float> trace(PathSampleGenerator &, const Ray &, MediumState *, MediumSample *, bool visibilityOnly=false) const;
     template<class Noise, class Model>
@@ -35,7 +39,10 @@ public:
     ~LatticeCubicGpisMedium() override;
     void fromJson(JsonPtr, const Scene &) override;
     rapidjson::Value toJson(Allocator &) const override;
+    void loadResources() override;
     void prepareForRender() override;
+    void teardownAfterRender() override;
+    const PhaseFunction *phaseFunction(const Vec3f &p) const override;
     // Read the same parameter fields as the CPU flight, including baked grid
     // parameters and one-sided derivatives. Used by offline ray diagnostics.
     struct ParameterSample { double sigma, ell; Vec3d sigmaGradient, ellGradient; };

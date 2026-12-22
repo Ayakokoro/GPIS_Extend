@@ -120,8 +120,12 @@ ClassicGlobalMedium::~ClassicGlobalMedium() = default;
 void ClassicGlobalMedium::fromJson(JsonPtr value, const Scene &scene)
 {
     JsonSerializable::fromJson(value, scene);
+    std::string mediumType="classic_global";
+    value.getField("type",mediumType);
     // These settings would silently change the intended classic_global law.
-    for (const char *key : {"phase_function", "transmittance", "density", "density_grid",
+    if (mediumType!="lattice_cubic_gpis" && value["phase_function"])
+        value.parseError("classic_global does not use 'phase_function', use material and gaussian_process");
+    for (const char *key : {"transmittance", "density", "density_grid",
                             "majorant_grid", "sigma_a", "sigma_s"})
         if (value[key]) value.parseError(std::string("classic_global does not use '") + key + "'; use material and gaussian_process");
     const auto gp = value.getRequiredMember("gaussian_process");
@@ -143,8 +147,6 @@ void ClassicGlobalMedium::fromJson(JsonPtr value, const Scene &scene)
     _mean = scene.fetchMeanFunction(mean);
     const auto covariance = gp.getRequiredMember("covariance");
     _covariance = scene.fetchCovarianceFunction(covariance);
-    std::string mediumType="classic_global";
-    value.getField("type",mediumType);
     // Other GP media share the parameter parser but implement their own tracking.
     _classicTracking=std::make_unique<ClassicTracking>();
     if (mediumType=="classic_global") {

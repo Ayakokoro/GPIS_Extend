@@ -1,5 +1,7 @@
 #include "LatticeCubicGpisMedium.hpp"
 #include "ClassicGlobalFpGradientMedium.hpp"
+#include "LatticeBsdfPhase.hpp"
+#include "LatticeMaterialIds.hpp"
 #include "GpisSdfGrid.hpp"
 #include "GpisSdfCubicRay.hpp"
 #include "LatticeNonstationaryParameters.hpp"
@@ -357,6 +359,31 @@ LatticeCubicGpisMedium::LatticeCubicGpisMedium() {
 LatticeCubicGpisMedium::~LatticeCubicGpisMedium() = default;
 void LatticeCubicGpisMedium::fromJson(JsonPtr value, const Scene &scene) {
     ClassicGlobalMedium::fromJson(value,scene);
+    _bsdfPhases.clear();
+    _materialIds.reset();
+    const auto primary=value["phase_function"];
+    const auto additional=value["additional_phase_functions"];
+    const auto labels=value["material_id_grid"];
+    if (primary) {
+        if (value["material"])
+            value.parseError("lattice_cubic_gpis accepts either material or phase_function");
+        auto addPhase=[&](JsonPtr phase) {
+            auto entry=std::make_shared<LatticeBsdfPhase>();
+            entry->fromJson(phase,scene);
+            _bsdfPhases.emplace_back(std::move(entry));
+        };
+        addPhase(primary);
+        if (additional) {
+            if (!additional.isArray()) additional.parseError("additional_phase_functions must be an array");
+            for (unsigned i=0;i<additional.size();++i) addPhase(additional[i]);
+        }
+        if (labels) {
+            _materialIds=std::make_unique<LatticeMaterialIds>();
+            _materialIds->fromJson(labels,scene);
+        } else if (_bsdfPhases.size()>1)
+            value.parseError("multiple lattice BSDFs require material_id_grid");
+    } else if (additional || labels)
+        value.parseError("material_id_grid and additional_phase_functions require phase_function");
     if (dynamic_cast<const GridNonstationaryCovariance *>(_covariance.get())) {
         auto c=value["gaussian_process"]["covariance"];
         if ((!c["grid"] && !c["variance"]) || c["ansio"] || c["aniso"])
@@ -418,6 +445,18 @@ rapidjson::Value LatticeCubicGpisMedium::toJson(Allocator &allocator) const {
     auto value=ClassicGlobalMedium::toJson(allocator);
     value["type"].SetString("lattice_cubic_gpis",allocator);
     value.RemoveMember("tracking_step");
+    if (!_bsdfPhases.empty()) {
+        value.RemoveMember("material");
+        value.AddMember("phase_function",_bsdfPhases.front()->toJson(allocator),allocator);
+        if (_bsdfPhases.size()>1) {
+            rapidjson::Value additional(rapidjson::kArrayType);
+            for (size_t i=1;i<_bsdfPhases.size();++i)
+                additional.PushBack(_bsdfPhases[i]->toJson(allocator),allocator);
+            value.AddMember("additional_phase_functions",additional,allocator);
+        }
+        if (_materialIds)
+            value.AddMember("material_id_grid",_materialIds->toJson(allocator),allocator);
+    }
     value.AddMember("correlation_context","renewal+",allocator);
     value.AddMember("inherit_full_gradient",_inheritFullGradient,allocator);
     value.AddMember("lattice_spacing_in_ell",_spacingInEll,allocator);
@@ -437,7 +476,22 @@ rapidjson::Value LatticeCubicGpisMedium::toJson(Allocator &allocator) const {
         JsonUtils::toJson(std::string(_threeSigmaPruning ? "three_sigma" : "conservative"),allocator),allocator);
     return value;
 }
+void LatticeCubicGpisMedium::loadResources() {
+    ClassicGlobalMedium::loadResources();
+    if (_materialIds) _materialIds->loadResources();
+    for (const auto &phase : _bsdfPhases) phase->loadResources();
+}
+void LatticeCubicGpisMedium::teardownAfterRender() {
+    for (const auto &phase : _bsdfPhases) phase->teardownAfterRender();
+    ClassicGlobalMedium::teardownAfterRender();
+}
+const PhaseFunction *LatticeCubicGpisMedium::phaseFunction(const Vec3f &p) const {
+    if (_bsdfPhases.empty()) return ClassicGlobalMedium::phaseFunction(p);
+    return _bsdfPhases[_materialIds ? _materialIds->lookup(p) : 0].get();
+}
 void LatticeCubicGpisMedium::prepareForRender() {
+    if (_materialIds) _materialIds->prepareForRender(_bsdfPhases.size());
+    for (const auto &phase : _bsdfPhases) phase->prepareForRender();
     const auto *se=dynamic_cast<const SquaredExponentialCovariance *>(_covariance.get());
     const auto *varying=dynamic_cast<const ProceduralNonstationaryCovariance *>(_covariance.get());
     const auto *tabulated=dynamic_cast<const GridNonstationaryCovariance *>(_covariance.get());
@@ -963,7 +1017,8 @@ std::optional<float> LatticeCubicGpisMedium::traceField(const Model &model,PathS
                 return hitT;
             }
             const bool backface=negativeEntry && axial>0;
-            if (backface && hasDiffuseMicroMaterial()) return hitT;
+            const bool observedNormal=!_bsdfPhases.empty() || hasDiffuseMicroMaterial();
+            if (backface && observedNormal) return hitT;
             Vector mean=eigen(meanGradient(vec(position)));
             double sd;
             flight.noise.transverse(piece,t,mean,sd);
@@ -980,8 +1035,14 @@ std::optional<float> LatticeCubicGpisMedium::traceField(const Model &model,PathS
             event->derivative=backface ? std::max(axial,minSpeed) : std::min(axial,-minSpeed);
             event->gradient.emplace(flight.direction,event->derivative,mean,sd);
             sample->eventContext=event;
-            sample->phase=event->gradient->isDelta() ? _deltaPhase.get() : _phaseFunction.get();
-            if (hasDiffuseMicroMaterial()) sample->aniso=vec(event->gradient->sample(rng));
+            if (_bsdfPhases.empty()) {
+                sample->phase=event->gradient->isDelta() ? _deltaPhase.get() : _phaseFunction.get();
+            } else {
+                const auto id=_materialIds ? _materialIds->lookup(sample->p) : 0;
+                sample->gpId=state->lastGPId=int(id);
+                sample->phase=_bsdfPhases[id].get();
+            }
+            if (observedNormal) sample->aniso=vec(event->gradient->sample(rng));
             state->pathContext.reset();
             state->advance();
             return hitT;

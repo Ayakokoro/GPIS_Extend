@@ -80,11 +80,12 @@ public:
         _cam.prepareForRender();
         _cam.requestOutputBuffers(_settings.renderOutputs());
 
-        for (std::shared_ptr<Medium> &m : _media)
-            m->prepareForRender();
-
+        // Media can reference named BSDFs and need their prepared lobes.
         for (std::shared_ptr<Bsdf> &b : _bsdfs)
             b->prepareForRender();
+
+        for (std::shared_ptr<Medium> &m : _media)
+            m->prepareForRender();
 
         int finiteCount = 0, lightCount = 0;
         for (std::shared_ptr<Primitive> &m : _primitives) {

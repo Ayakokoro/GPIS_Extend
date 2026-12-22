@@ -11,6 +11,7 @@
 #include "primitives/Cube.hpp"
 #include "sampling/IndependentPathSampler.hpp"
 #include "thread/ThreadUtils.hpp"
+#include <nlohmann/json.hpp>
 #include <openvdb/io/File.h>
 #include <openvdb/openvdb.h>
 #include <rapidjson/stringbuffer.h>
@@ -18,6 +19,7 @@
 #include <cmath>
 #include <filesystem>
 #include <iostream>
+#include <limits>
 #include <optional>
 #include <stdexcept>
 
@@ -79,9 +81,8 @@ void writeMeanGrid(const fs::path &path,std::optional<float> constant=std::nullo
     file.write(openvdb::GridPtrVec{vdb});
     file.close();
 }
-std::shared_ptr<LatticeCubicGpisMedium> loadJson(const std::string &json) {
+std::shared_ptr<LatticeCubicGpisMedium> loadJson(const std::string &json,const Scene &scene=Scene()) {
     JsonDocument document(Path("lattice-medium-test.json"),json);
-    Scene scene;
     auto medium=std::dynamic_pointer_cast<LatticeCubicGpisMedium>(scene.fetchMedium(document));
     require(bool(medium),"medium factory");
     medium->loadResources();
@@ -120,6 +121,176 @@ IndependentPathSampler sampler(unsigned sample) {
     IndependentPathSampler rng(317,false);
     rng.startPath(3,sample);
     return rng;
+}
+
+void testLatticeBsdfs(const fs::path &path) {
+    using Json=nlohmann::json;
+    using Coord=openvdb::Coord;
+    const auto idsPath=path.parent_path()/"lattice-materials.vdb";
+    // The labels have a different pitch and origin from the SDF. The split
+    // between centres 0 and 1 is at world x=1/8, only on the lower plate.
+    auto ids=openvdb::FloatGrid::create(0.f);
+    auto transform=openvdb::math::Transform::createLinearTransform(1./8);
+    transform->postTranslate(openvdb::Vec3d(1./16,0.,0.));
+    ids->setTransform(transform);
+    ids->setName("labels");
+    ids->fill(openvdb::CoordBBox(Coord(-4,-4,-4),Coord(4,4,36)),0.f);
+    ids->fill(openvdb::CoordBBox(Coord(1,-4,-4),Coord(4,4,4)),1.f);
+    ids->fill(openvdb::CoordBBox(Coord(-4,-4,-4),Coord(-1,4,4)),2.f);
+    openvdb::GridPtrVec grids{ids};
+    auto invalid=[&](const char *name,float label) {
+        auto grid=ids->deepCopy();
+        grid->setName(name);
+        grid->tree().setValue(Coord(1,0,0),label);
+        grids.push_back(grid);
+    };
+    invalid("negative",-1.f);
+    invalid("fractional",.5f);
+    invalid("out_of_range",3.f);
+    invalid("nonfinite",std::numeric_limits<float>::quiet_NaN());
+    openvdb::io::File(idsPath.string()).write(grids);
+
+    auto serialize=[](const LatticeCubicGpisMedium &medium) {
+        rapidjson::Document doc;
+        rapidjson::StringBuffer buffer;
+        rapidjson::Writer<rapidjson::StringBuffer> writer(buffer);
+        medium.toJson(doc.GetAllocator()).Accept(writer);
+        return Json::parse(buffer.GetString());
+    };
+    const auto legacy=load(path,true);
+    Json config=serialize(*legacy);
+    config.erase("material");
+    Scene scene;
+    JsonDocument library(Path("lattice-bsdfs.json"),R"({"bsdfs":[
+        {"name":"paint","type":"lambert","albedo":[0.75,0.5,0.25]}]})");
+    scene.fromJson(library,scene);
+    config["phase_function"]={{"type","brdf"},{"bsdf","paint"}};
+    config["additional_phase_functions"]=Json::parse(R"([
+        {"type":"brdf","bsdf":{"type":"mirror","albedo":[0.25,0.5,0.75]}},
+        {"type":"brdf","bsdf":{"type":"rough_plastic","distribution":"ggx",
+                              "roughness":0.35,"albedo":[0.75,0.25,0.125]}}])");
+    config["material_id_grid"]={{"type","vdb"},{"file",idsPath.generic_string()},
+        {"density_name","labels"},{"emission_name",""},{"interpolate","point"},
+        {"normalize_size",false},{"request_sdf",false},{"integration_method","raymarching"}};
+    const auto multi=loadJson(config.dump(),scene);
+    const auto restored=loadJson(serialize(*multi).dump(),scene);
+    const Vec3f down(0.f,0.f,-1.f);
+    for (const auto &medium : {multi,restored}) for (int id=0;id<2;++id) {
+        const Ray ray(Vec3f(id ? .15625f : .09375f,0.f,2.f),down,0,3);
+        auto rng=sampler(7),ref=rng;
+        auto state=freshState();
+        MediumSample hit;
+        const auto first=legacy->firstHitDistance(ref,ray,nullptr);
+        require(first && medium->sampleDistance(rng,ray,state,hit) && !hit.exited && hit.t==*first,
+                "material lookup must preserve the geometry and realization");
+        require(hit.gpId==id && hit.phase && hit.phase==medium->phaseFunction(hit.p),
+                "nearest label at the hit selects the phase");
+        require(state.lastGPId==id && (medium->phaseFunction(Vec3f(100.f))==hit.phase)==(id==0),
+                "state stores the label and out-of-grid queries use the background");
+        PhaseSample scatter;
+        require(hit.phase->sample(rng,down,hit,scatter) && scatter.pdf>0,"sample lattice BSDF");
+        require(hit.phase->evalGrad(down,scatter.w,hit)==Vec3f(hit.aniso),"query measured lattice gradient");
+        require(scatter.sampledDelta==(id==1),"only the mirror selects a delta reflection");
+        const Vec3f tint=id ? Vec3f(.25f,.5f,.75f) : Vec3f(.75f,.5f,.25f);
+        require(scatter.weight==tint,"BSDF weight for selected label");
+        const auto birth=std::dynamic_pointer_cast<const FpGradientPathContext>(scatter.pathContext);
+        require(birth && birth->owner==medium.get() && birth->value==0 && birth->derivative>0,
+                "BSDF must condition the outgoing lattice ray");
+        const Eigen::Vector3d n=birth->gradient.normalized();
+        if (id) {
+            close((birth->direction-(2*n.z()*n-Eigen::Vector3d::UnitZ())).norm(),0,1e-6,
+                  "mirror reflects about the sampled gradient");
+        } else {
+            close(scatter.pdf,n.dot(birth->direction)*INV_PI,1e-6,"Lambert samples the observed hemisphere");
+            std::shared_ptr<const MediumPathContext> shadow;
+            const auto f=hit.phase->evalConnection(rng,down,scatter.w,hit,shadow);
+            require(shadow && (f-tint*float(scatter.pdf)).length()<1e-6f,
+                    "Lambert light connection uses the selected BSDF");
+            const auto branch=std::dynamic_pointer_cast<const FpGradientPathContext>(shadow);
+            require(branch && branch->gradient==birth->gradient,"connection preserves the observed gradient");
+        }
+    }
+
+    // A third label selects an inline glossy BSDF which requires preparation.
+    const Ray plasticRay(Vec3f(-.125f,0.f,2.f),down,0,3);
+    auto glossyRng=sampler(3);
+    auto glossyState=freshState();
+    MediumSample glossy;
+    require(restored->sampleDistance(glossyRng,plasticRay,glossyState,glossy) &&
+            !glossy.exited && glossy.phase && glossy.gpId==2,"rough plastic hit");
+    std::shared_ptr<const MediumPathContext> connection;
+    const auto f=glossy.phase->evalConnection(glossyRng,down,-down,glossy,connection);
+    const auto pdf=glossy.phase->pdf(down,-down,glossy);
+    require(connection && pdf>0 && std::isfinite(pdf) && f.x()>f.y() && f.y()>f.z() && f.z()>0,
+            "rough plastic evaluates its diffuse substrate and glossy lobe");
+
+    auto reject=[&](const Json &bad,const char *message) {
+        try { loadJson(bad.dump(),scene); }
+        catch (const std::exception &) { return; }
+        throw std::runtime_error(message);
+    };
+    for (const char *channel : {"negative","fractional","out_of_range","nonfinite"}) {
+        auto bad=config;
+        bad["material_id_grid"]["density_name"]=channel;
+        reject(bad,"invalid material ID accepted");
+    }
+    auto bad=config;
+    bad["material_id_grid"]["interpolate"]="linear";
+    reject(bad,"material IDs must be discrete");
+    config.erase("material_id_grid");
+    reject(config,"multiple BSDFs without a material selection rule");
+    config.erase("additional_phase_functions");
+    bad=config;
+    bad["material"]={{"type","mirror"}};
+    reject(bad,"conflicting legacy material and BSDF");
+    bad=config;
+    bad["phase_function"]["bsdf"]={{"type","forward"}};
+    reject(bad,"forward-only BSDF lacks reflection");
+
+    // A single dielectric needs no ID grid. In reflection-only transport it
+    // must keep the Fresnel factor and never transmit into the solid.
+    const Ray ray(Vec3f(0.f,0.f,2.f),down,0,3);
+    config["phase_function"]["bsdf"]={{"type","dielectric"},{"ior",1.34}};
+    const auto water=loadJson(config.dump());
+    for (unsigned i=0;i<8;++i) {
+        auto rng=sampler(i);
+        auto state=freshState();
+        MediumSample hit;
+        PhaseSample scatter;
+        require(water->sampleDistance(rng,ray,state,hit) && !hit.exited && hit.gpId==0 &&
+                hit.phase && hit.phase->sample(rng,down,hit,scatter),"single dielectric BSDF");
+        const auto birth=std::dynamic_pointer_cast<const FpGradientPathContext>(scatter.pathContext);
+        require(birth && birth->derivative>0,"dielectric must reflect outward");
+        const float F=Fresnel::dielectricReflectance(1.f/1.34f,float(birth->gradient.normalized().z()));
+        close((scatter.weight-Vec3f(F)).length(),0,1e-5,"reflection-only Fresnel weight");
+    }
+
+    // The same BSDF can sample both a continuous and a delta lobe. Only the
+    // continuous lobe competes with light sampling.
+    config["phase_function"]["bsdf"]={{"type","plastic"},{"ior",2.5},{"albedo",.5}};
+    const auto plastic=loadJson(config.dump());
+    auto rng=sampler(11);
+    auto state=freshState();
+    MediumSample hit;
+    require(plastic->sampleDistance(rng,ray,state,hit) && !hit.exited && hit.phase &&
+            !hit.phase->isSpecular(),"mixed BSDF permits light sampling");
+    bool delta=false,diffuse=false;
+    for (unsigned i=0;i<100 && !(delta && diffuse);++i) {
+        PhaseSample scatter;
+        require(hit.phase->sample(rng,down,hit,scatter) && scatter.pdf>0,"plastic sample");
+        const auto birth=std::dynamic_pointer_cast<const FpGradientPathContext>(scatter.pathContext);
+        require(birth && birth->derivative>0,"plastic must reflect outward");
+        const auto n=birth->gradient.normalized();
+        const Eigen::Vector3d reflection=2*n.z()*n-Eigen::Vector3d::UnitZ();
+        if (scatter.sampledDelta) {
+            delta=true;
+            close((birth->direction-reflection).norm(),0,1e-6,"plastic delta direction");
+        } else {
+            diffuse=true;
+            close(hit.phase->pdf(down,scatter.w,hit),scatter.pdf,1e-6,"plastic continuous density");
+        }
+    }
+    require(delta && diffuse,"plastic sampled both lobes");
 }
 
 class SurfaceLightingProbe : public TraceBase {
@@ -1042,6 +1213,7 @@ int main(int argc,char **argv) try {
     testProcessBoxExit();
     testParameterFields();
     writeMeanGrid(path);
+    testLatticeBsdfs(path);
     testGridParameters(path);
     testAcceleratedTraversal(path);
     testFreshEntry(path);

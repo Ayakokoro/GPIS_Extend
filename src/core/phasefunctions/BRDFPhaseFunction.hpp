@@ -8,7 +8,7 @@ namespace Tungsten {
 
 class BRDFPhaseFunction : public PhaseFunction
 {
-private:
+protected:
     std::shared_ptr<Bsdf> _bsdf;
 
 public:

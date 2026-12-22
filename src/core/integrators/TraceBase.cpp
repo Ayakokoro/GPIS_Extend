@@ -3,6 +3,7 @@
 #include "primitives/Cube.hpp"
 #include "media/ClassicGlobalMedium.hpp"
 #include "media/LatticeCubicGpisMedium.hpp"
+#include "media/LatticeBsdfPhase.hpp"
 #include "media/GlobalConditionalMedium.hpp"
 #include "media/ClassicLocalMedium.hpp"
 #include "media/PoissonEllipsoidMedium.hpp"
@@ -519,9 +520,10 @@ bool TraceBase::advanceDirectLighting(DirectLightingState &direct, PathSampleGen
                             light.directPdf(_threadId, direct.lightData, direct.lightInfo, event.info->p));
                     } else {
                         direct.result = e*direct.phaseSample.weight;
-                        direct.result *= float(volumeScatterMisWeight(medium,sample,parentRay.dir(),
-                            direct.phaseSample.w,direct.phaseSample.pdf,
-                            light.directPdf(_threadId,direct.lightData,direct.lightInfo,sample.p)));
+                        if (!direct.phaseSample.sampledDelta)
+                            direct.result *= float(volumeScatterMisWeight(medium,sample,parentRay.dir(),
+                                direct.phaseSample.w,direct.phaseSample.pdf,
+                                light.directPdf(_threadId,direct.lightData,direct.lightInfo,sample.p)));
                     }
                 }
             }
@@ -867,8 +869,9 @@ Vec3f TraceBase::volumePhaseSample(const Primitive &light,
 
     Vec3f phaseF = e*phaseSample.weight;
 
-    phaseF *= float(volumeScatterMisWeight(medium,mediumSample,parentRay.dir(),phaseSample.w,
-        phaseSample.pdf,light.directPdf(_threadId,data,info,mediumSample.p)));
+    if (!phaseSample.sampledDelta)
+        phaseF *= float(volumeScatterMisWeight(medium,mediumSample,parentRay.dir(),phaseSample.w,
+            phaseSample.pdf,light.directPdf(_threadId,data,info,mediumSample.p)));
 
     return phaseF;
 }
@@ -1013,7 +1016,9 @@ bool TraceBase::handleVolume(PathSampleGenerator &sampler, MediumSample &mediumS
 
     PhaseSample phaseSample;
     if (!mediumSample.phase->sample(sampler, ray.dir(), mediumSample, phaseSample)) {
-        std::cout << "Wrong normal direction in sampling phase function!\n";
+        // A lattice BSDF can legitimately reject a sampled microfacet.
+        if (!dynamic_cast<const LatticeBsdfPhase *>(mediumSample.phase))
+            std::cout << "Wrong normal direction in sampling phase function!\n";
         return false;
     }
 

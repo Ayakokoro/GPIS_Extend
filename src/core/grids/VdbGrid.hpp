@@ -100,6 +100,9 @@ public:
     virtual void requestSDF() override;
 
     float density(Vec3f p) const override;
+    // Discrete labels need the original sparse tree, including its background
+    // outside the active bounds, without the continuous density clamp.
+    openvdb::FloatGrid::ConstPtr densityGrid() const { return _densityGrid; }
     // Export the linear mean grid for a batched GPU GPIS tracer.
     // Returns false when this grid uses unsupported interpolation or detail grids.
     bool exportLinearDensity(DenseDensity &out) const;

@@ -14,6 +14,9 @@ struct PhaseSample
     // Conditioned grazing lobes can exceed the float density range while
     // their directions, weights and MIS ratios remain finite.
     double pdf;
+    // A mixed BSDF may select a discrete reflection even when its phase
+    // also has a continuous lobe. A light sample cannot compete with it.
+    bool sampledDelta = false;
 };
 
 }

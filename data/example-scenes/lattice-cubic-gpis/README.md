@@ -8,6 +8,36 @@ build/Release/tungsten.exe -t 8 -s 20261024 -d outputs/lattice-shaderball data/e
 
 场景读取 `outputs/shaderball_vdb_ray_profiles_20261117/fields/shaderball_sdf.vdb`。新检出需要先准备这个未纳入版本控制的体数据。仓库中现有的 `tools/surface_compare/shaderball_vdb_profiles.py` 给出了用 `gpis_shaderball_bake` 以 0.005 的体素间距烘焙、再用 `gpis_nvdb_to_vdb` 转换的命令。对已有的其他线性 VDB，可以直接换掉场景中的网格路径和密度通道名。
 
+## Tungsten BSDF 和多材质 ID
+
+已有 `material` 配置沿用原有的固定材质与梯度采样。要复用 Tungsten 的 BSDF，移除介质中的 `material`，将下面的字段放进同一个 `lattice_cubic_gpis` 介质。单一材质只需要 `phase_function`。其中的 `bsdf` 既可以是内联对象，也可以是场景顶层 `bsdfs` 中定义的名字。
+
+```json
+{
+    "phase_function": {"type": "brdf", "bsdf": "ocean"},
+    "additional_phase_functions": [
+        {"type": "brdf", "bsdf": {"type": "rough_plastic", "distribution": "ggx",
+                                 "roughness": 0.35, "albedo": [0.12, 0.095, 0.075]}},
+        {"type": "brdf", "bsdf": {"type": "lambert", "albedo": [0.91, 0.96, 0.99]}}
+    ],
+    "material_id_grid": {
+        "type": "vdb", "file": "labels.vdb", "density_name": "material_id",
+        "interpolate": "point", "normalize_size": false, "emission_name": "",
+        "request_sdf": false, "integration_method": "raymarching"
+    }
+}
+```
+
+上例中可以在场景根对象里定义 `"bsdfs": [{"name":"ocean","type":"lambert","albedo":[0.035,0.2,0.32]}]`。ID 0 对应 `phase_function`，ID 1 和 2 按顺序对应附加材质。标签用 OpenVDB FloatGrid 保存，包含背景值在内的所有值都必须是范围内的非负整数。建议背景设为 0。渲染前会检查非法值。
+
+标量均值网格仍采用三线性插值。只有散射命中才将世界坐标转换到标签网格的索引空间，取最近节点上的 ID。两个网格可以有不同的分辨率和原点。位于标签网格外的命中使用其背景值。所有材质共用同一个随机场和核。首交距离、裁剪与阴影可见性查询都不依赖材质标签。
+
+新路径在碰撞处采样一次完整梯度，BSDF 采样与直接光连接共享该法线，两个分支各自携带 Renewal+ 的条件化状态。理想镜面方向按离散反射采样，原 `material` 的镜面模式仍使用原本的条件梯度积分。两者的估计器和噪声表现可能不同。
+
+当前接口只请求反射分量。对于 `dielectric` 和 `rough_dielectric`，只保留菲涅耳反射，尚未追踪进入实体后的折射传播。纯透射或纯直通材质会报错。GPIS 命中没有网格 UV，BSDF 接收世界位置和固定的 UV (0, 0)。空间分区应使用标签网格。
+
+使用 Tungsten 的 `mixed` 组合材质时，建议把各个子材质放在场景顶层 `bsdfs` 中，按名称引用。`mixed` 自身不会递归初始化内联子材质，类似 `rough_plastic` 的子材质需要单独预计算。
+
 ## 非平稳 shaderball
 
 使用同一份 VDB 和 `shaderball-nonstationary.json` 可以渲染随高度变化的振幅和长度尺度。

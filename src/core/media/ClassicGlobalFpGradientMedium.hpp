@@ -21,6 +21,11 @@ struct FpGradientEventContext final : MediumEventContext {
     std::optional<ConditionalGpis::FixedSpeedGradientDistribution> gradient;
 };
 
+std::shared_ptr<const FpGradientPathContext> fpGradientSuccessor(
+    const FpGradientEventContext &event, const Eigen::Vector3d &gradient,
+    const Vec3f &wo, const Vec3f &position,
+    std::optional<Eigen::Vector3d> reflection=std::nullopt);
+
 // Phase sampling and light connections share the observed axial speed.
 std::shared_ptr<PhaseFunction> makeFixedGradientPhase(const ClassicGlobalMedium &medium, bool delta);
 

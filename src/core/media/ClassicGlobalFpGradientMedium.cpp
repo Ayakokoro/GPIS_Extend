@@ -12,10 +12,11 @@ namespace {
 Eigen::Vector3d eigen(const Vec3f &v) { return {v.x(),v.y(),v.z()}; }
 Eigen::Vector3d eigen(const Vec3d &v) { return {v.x(),v.y(),v.z()}; }
 Vec3d vec(const Eigen::Vector3d &v) { return {v.x(),v.y(),v.z()}; }
+}
 
-std::shared_ptr<const FpGradientPathContext> successor(const FpGradientEventContext &event,
+std::shared_ptr<const FpGradientPathContext> fpGradientSuccessor(const FpGradientEventContext &event,
         const Eigen::Vector3d &gradient,const Vec3f &wo,const Vec3f &position,
-        std::optional<Eigen::Vector3d> reflection=std::nullopt) {
+        std::optional<Eigen::Vector3d> reflection) {
     auto next=std::make_shared<FpGradientPathContext>();
     next->owner=event.owner; next->origin=event.position;
     next->direction=reflection ? reflection->normalized() : eigen(wo).normalized();
@@ -30,6 +31,7 @@ std::shared_ptr<const FpGradientPathContext> successor(const FpGradientEventCont
     return next;
 }
 
+namespace {
 // The same fixed-axial-gradient construction as SingleHistoryPhase: sample the
 // axial latent once with the collision, then both MIS strategies condition on
 // it. The transverse Gaussian is exact for a stationary anisotropic SE kernel.
@@ -72,11 +74,11 @@ public:
         if(e.derivative>0) return Vec3f(0.f);
         const Vec3f value=eval(wi,wo,s);
         if(value==0.f) return value;
-        if(_medium.hasDiffuseMicroMaterial()) state=successor(e,eigen(s.aniso),wo,s.p);
+        if(_medium.hasDiffuseMicroMaterial()) state=fpGradientSuccessor(e,eigen(s.aniso),wo,s.p);
         else {
             const auto g=e.gradient->gradientForDirection(eigen(wo));
             if(!g) throw std::runtime_error("FP connection lost gradient support");
-            state=successor(e,*g,wo,s.p,Eigen::Vector3d(eigen(wo).normalized()));
+            state=fpGradientSuccessor(e,*g,wo,s.p,Eigen::Vector3d(eigen(wo).normalized()));
         }
         return value;
     }
@@ -86,7 +88,7 @@ public:
             r.w=sampleObservedCosine(sampler,s); r.pdf=pdf(wi,r.w,s);
             r.weight=_medium.reflectance(1);
             if(!(r.pdf>0)) return false;
-            r.pathContext=successor(e,eigen(s.aniso),r.w,s.p);
+            r.pathContext=fpGradientSuccessor(e,eigen(s.aniso),r.w,s.p);
         } else {
             cg::Random rng(sampler);
             const Eigen::Vector3d g=e.gradient->sample(rng);
@@ -99,7 +101,7 @@ public:
             r.pdf=_delta ? 1. : e.gradient->phasePdfForGradient(g);
             if(!(r.pdf>0) || !std::isfinite(r.pdf))
                 throw std::runtime_error("invalid FP sampled phase PDF");
-            r.pathContext=successor(e,g,r.w,s.p,reflected);
+            r.pathContext=fpGradientSuccessor(e,g,r.w,s.p,reflected);
         }
         return true;
     }
