@@ -236,7 +236,10 @@ void testGridParameters(const fs::path &path) {
             if (pass) field.condition(0.,.01);
             for (int i=0;i<40;++i) {
                 const auto piece=field.piece((i%33)/16.);
+                const auto left=field.leftJet(piece);
                 const auto c=field.segment(piece);
+                close(left[0],c[0],1.e-12,"grid predictor left value");
+                close(left[1]*piece.width(),c[1],1.e-12,"grid predictor outgoing slope");
                 const auto ref=field.realization.segment(piece.start,piece.end,
                     field.at(piece.start,1),field.at(piece.end,-1));
                 for (int k=0;k<4;++k) close(c[k],ref[k],1.e-12,"grid one-sided jet reuse");
@@ -261,6 +264,16 @@ void testAcceleratedTraversal(const fs::path &path) {
         catch (const std::exception &) { rejected=true; }
         require(rejected,"reject invalid or approximate conservative acceleration");
     }
+    const std::string unifiedFlags=flags+R"("lattice_unified_skip":true,)";
+    const auto unified=load(path,true,false,"three_sigma","",std::nullopt,tint,false,unifiedFlags);
+    const auto unifiedJson=unified->toJson(doc.GetAllocator());
+    require(unifiedJson["lattice_unified_skip"].GetBool(),"unified skip serialization");
+    require(unifiedJson["lattice_adaptive_steps"].GetInt()==0,
+            "unified traversal must disable endpoint look-ahead in older scenes");
+    bool invalid=false;
+    try { load(path,true,false,"three_sigma","",std::nullopt,Mirror,false,R"("lattice_unified_skip":true,)"); }
+    catch (const std::exception &) { invalid=true; }
+    require(invalid,"unified mode without a statistical bound");
     // Exact checks for resolution, derivative constraints and the two-step guard.
     // On the blank half of a zero-amplitude ramp the ray is deterministic.
     const std::string ramp=R"({"type":"proc_nonstationary","cov":{"type":"squared_exponential","sigma":1,"lengthScale":0.0125},"var":{"type":"noise","noise":"left_right","min":0,"max":0.01,"start":-0.25,"end":0.25}})";
@@ -270,6 +283,9 @@ void testAcceleratedTraversal(const fs::path &path) {
         const auto exact=load(path,true,false,"conservative","",std::nullopt,Mirror,false,
                               R"("lattice_adaptive_steps":2,)",cov);
         const auto fast=load(path,true,false,"three_sigma","",std::nullopt,Mirror,false,flags,cov);
+        const auto joint=load(path,true,false,"three_sigma","",std::nullopt,Mirror,false,unifiedFlags,cov);
+        const auto early=load(path,true,false,"three_sigma","",std::nullopt,Mirror,false,
+            R"("lattice_octree":true,"lattice_node_sigma":6,"lattice_unified_skip":true,)",cov);
         for (unsigned i=0;i<32;++i) {
             const bool zero=i%4==0 && cov==ramp;
             const Ray r(Vec3f(zero ? -.375f : -.15f,0,2.f),Vec3f(zero ? 0.f : .083f,.013f,-1.f),0,3);
@@ -280,6 +296,22 @@ void testAcceleratedTraversal(const fs::path &path) {
             require(ref && tight && approx,"plate traversal missed");
             close(*ref,*tight,1.e-6,"conservative two-step prediction changed a hit");
             if (zero) close(*approx,2.,1.e-6,"zero-noise plate hit");
+            auto d=sampler(i);
+            const auto jointHit=joint->firstHitDistance(d,r,nullptr);
+            require(bool(jointHit),"unified skip missed the plate");
+            close(*jointHit,*approx,1.e-6,"unified skips changed the paired plate hit");
+            auto e=sampler(i);
+            const auto earlyHit=early->firstHitDistance(e,r,nullptr);
+            require(bool(earlyHit),"early skip without predictor missed the plate");
+            close(*earlyHit,*approx,1.e-6,"early skips changed the paired plate hit");
+            // A non-knot entry has already evaluated both endpoints for
+            // its sign. Check its cached cubic against the plain tracer.
+            const Ray inside(Vec3f(zero ? -.375f : -.15f,0,1.01f),r.dir(),.001f,.5f);
+            auto f=sampler(i),g=sampler(i);
+            const auto baseHit=plain->firstHitDistance(f,inside,nullptr);
+            const auto insideHit=joint->firstHitDistance(g,inside,nullptr);
+            require(bool(baseHit)==bool(insideHit),"interior entry changed visibility");
+            if (baseHit) close(*insideHit,*baseHit,1.e-6,"interior entry changed the paired root");
         }
     }
 }

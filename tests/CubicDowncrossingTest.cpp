@@ -27,6 +27,19 @@ void miss(Cubic p,bool &fromPositive,bool expectedSign) {
 }
 
 int main() {
+    {
+        bool side=true;
+        double x=0.;
+        Stage stage;
+        verify(!first({1.,0.,0.,0.},side,x,false,&stage) && stage==Stage::Bezier,
+               "strictly positive controls must bypass the derivative test");
+        verify(!first({1.,-3.6,3.6,0.},side,x,false,&stage) && stage==Stage::Monotone,
+               "mixed controls without a crossing must bypass root refinement");
+        verify(first({1.,-2.,0.,0.},side,x,true,&stage) && stage==Stage::Monotone,
+               "visibility should stop at the bracket");
+        verify(first({1.,-2.,0.,0.},side,x,false,&stage) && stage==Stage::Refinement,
+               "distance should refine the bracket");
+    }
     hit({0.45*0.55,-1.,1.,0.},0.45);
     // Dyadic coordinates specify a narrow negative slot without rounding its roots.
     constexpr double halfWidth=1./65536;

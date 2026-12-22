@@ -79,6 +79,7 @@ class GridLatticeRayField {
             if (in.sigmaSlope!=out.sigmaSlope || in.ellSlope!=out.ellSlope) {
                 const LatticeNoiseParameters fixed{in.sigma,in.ell,0.,0.};
                 double value=0.,left=0.,right=0.;
+                if (realization.evaluationCounter) ++*realization.evaluationCounter;
                 _model.kernel.forEachKnot(t,fixed,[&](std::int64_t j,double b,double axial,
                                                       double ds,double de) {
                     const double z=realization.coefficient(j);
@@ -124,8 +125,15 @@ public:
         result[1]*=kernelSpacing();
         return result;
     }
+    Jet leftJet(const LatticeNoisePiece &p) const {
+        if (_nextTime!=p.start) {
+            _nextJet=realization.knot(p.start,at(p.start,1));
+            _nextTime=p.start;
+        }
+        return _nextJet;
+    }
     std::array<double,4> segment(const LatticeNoisePiece &p) const {
-        const Jet a=_nextTime==p.start ? _nextJet : realization.knot(p.start,at(p.start,1));
+        const Jet a=leftJet(p);
         const Jet b=endpoint(p);
         const double da=p.width()*a[1],db=p.width()*b[1],delta=b[0]-a[0];
         return {a[0],da,3*delta-2*da-db,da+db-2*delta};

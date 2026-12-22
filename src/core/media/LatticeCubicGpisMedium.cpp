@@ -36,7 +36,9 @@ struct LatticeAcceleration {
     int maxSteps=0;
     bool profile=false;
     enum Counter { Flights, Renewals, Pieces, Cubics, BandJumps, SignedJumps, NodeTests,
-        NodeJumps, ConditionedJumps, KnotJumps, KnotsPassed, Tried2, Tried4, Skipped2, Skipped4, Knots, Count };
+        NodeJumps, ConditionedJumps, KnotJumps, KnotsPassed, Tried2, Tried4, Skipped2, Skipped4, Knots,
+        AxialConvolutions, CrossKnots, CrossBoth, EarlyTests, EarlyJumps,
+        EarlyPartialJumps, EarlyInteriorKnots, BezierTests, BezierRejects, RootRefinements, Count };
     std::atomic<std::uint64_t> totals[Count]{};
     LatticeAcceleration() {
         const char *env=std::getenv("TUNGSTEN_LATTICE_STATS");
@@ -46,8 +48,15 @@ struct LatticeAcceleration {
     struct Stats {
         LatticeAcceleration *dest;
         std::uint64_t counts[Count]{};
-        explicit Stats(LatticeAcceleration *data) : dest(data->profile ? data : nullptr) {}
+        std::uint64_t *previous=nullptr;
+        explicit Stats(LatticeAcceleration *data) : dest(data->profile ? data : nullptr) {
+            if (dest) {
+                previous=NonstationaryLatticeGaussianRay::evaluationCounter;
+                NonstationaryLatticeGaussianRay::evaluationCounter=&counts[AxialConvolutions];
+            }
+        }
         ~Stats() {
+            if (dest) NonstationaryLatticeGaussianRay::evaluationCounter=previous;
             if (dest) for (int i=0;i<Count;++i)
                 if (counts[i]) dest->totals[i].fetch_add(counts[i],std::memory_order_relaxed);
         }
@@ -56,7 +65,10 @@ struct LatticeAcceleration {
         if (!profile || !totals[Flights].load()) return;
         const char *keys[]={"flights","conditioned","noise_pieces","tested_cubics","band_jumps",
             "negative_band_jumps","node_tests","node_jumps","conditioned_jumps","knot_jumps","knots_passed","tried_two",
-            "tried_four","accepted_two","accepted_four","predictor_knots"};
+            "tried_four","accepted_two","accepted_four","predictor_knots",
+            "nonstationary_axial_convolutions","node_cross_knot","node_cross_both",
+            "early_tests","early_jumps","early_partial_jumps","early_interior_knots",
+            "bezier_tests","bezier_rejections","root_refinements"};
         static_assert(sizeof(keys)/sizeof(*keys)==Count,"profile keys");
         std::ostringstream s;
         s<<"LATTICE_STATS {";
@@ -125,7 +137,7 @@ template<class Params> double varyingSlopeBound(const Params &p,const Nonstation
 // Statistics are stored separately so stationary fields pay no per-node cost.
 // For tabulated parameters jets are split at every face. Procedural endpoints
 // can straddle a block, so extend that block by one complete lattice spacing.
-void prepareNodeSlopes(Acc &a,const GpisSdfGrid &g,const VaryingLatticeModel *proc) {
+void prepareNodeSlopes(Acc &a,const GpisSdfGrid &g,const VaryingLatticeModel *proc,double slopeFactor) {
     if (!(a.noiseSlope>0. && std::isfinite(a.noiseSlope)) || (!proc && !a.gridModel)) return;
     const auto dim=g.macrocellDimensions,parents=g.parentDimensions;
     a.factors[0].resize(g.macrocells.size());
@@ -137,7 +149,7 @@ void prepareNodeSlopes(Acc &a,const GpisSdfGrid &g,const VaryingLatticeModel *pr
         double rate=a.noiseSlope;
         if (a.gridModel) {
             const auto bounds=a.gridModel->brickBounds(Vec3i(x,y,z)*8);
-            rate=varyingSlopeBound(bounds,a.gridModel->kernel);
+            rate=varyingSlopeBound(bounds,a.gridModel->kernel,slopeFactor);
         } else if (x && y && z && x+1<dim.x() && y+1<dim.y() && z+1<dim.z() && inv.allFinite()) {
             const auto &p=proc->parameters;
             const Vec3i q=g.macrocellOrigin+Vec3i(x,y,z)*8+Vec3i(4);
@@ -148,7 +160,7 @@ void prepareNodeSlopes(Acc &a,const GpisSdfGrid &g,const VaryingLatticeModel *pr
             const double width=std::max(p.minEll,std::min(lo.ell,hi.ell)*(1.-1.e-7));
             const GridLatticeModel::LocalBounds bounds{width,p.sigmaInBox(c-h,c+h),
                                                       p.maxSigmaGradient,p.maxEllGradient};
-            rate=varyingSlopeBound(bounds,proc->kernel);
+            rate=varyingSlopeBound(bounds,proc->kernel,slopeFactor);
         }
         const double factor=std::min(1.,rate/a.noiseSlope*(1.+1.e-7));
         a.factors[0][i]=factor;
@@ -188,6 +200,7 @@ struct StationaryRayNoise {
     StationaryRayNoise(const LatticeGaussianKernel &k, const Vector &, const Vector &, uint32 seed)
     : kernel(k), realization(k,seed) {}
     NoiseJet jet(int i) const { return realization.knot(i); }
+    NoiseJet leftJet(const NoisePiece &p) const { return jet(p.cell); }
     double correctionEnd() const { return realization.correctionEnd(); }
     double kernelSpacing() const { return kernel.spacing; }
     NoisePiece piece(double t) const {
@@ -247,6 +260,13 @@ struct VaryingRayNoise {
         const double knot=std::floor(target/h)*h;
         return knot<=target && knot>a+h ? knot : a;
     }
+    NoiseJet leftJet(const NoisePiece &p) const {
+        // Ramp cuts can split lattice intervals. Use the outgoing side.
+        return realization.knot(p.start,at(p.start,1));
+    }
+    Cubic fromLeft(const NoisePiece &p,const NoiseJet &left) const {
+        return realization.segmentFromLeft(p.start,p.end,left,at(p.end,-1));
+    }
     NoiseJet jet(int i) const {
         const double t=i*model.kernel.spacing;
         auto v=realization.knot(t,at(t,1));
@@ -267,9 +287,7 @@ struct VaryingRayNoise {
         return p;
     }
     LatticeNoiseParameters at(double t,int side) const { return model.parameters.at(origin,direction,t,side); }
-    Cubic segment(const NoisePiece &p) const {
-        return realization.segment(p.start,p.end,at(p.start,1),at(p.end,-1));
-    }
+    Cubic segment(const NoisePiece &p) const { return fromLeft(p,leftJet(p)); }
     double absoluteBound() const { return realization.absoluteBound(); }
     double boundUntil(double begin,double limit,double &end) const {
         end=limit;
@@ -375,6 +393,7 @@ void LatticeCubicGpisMedium::fromJson(JsonPtr value, const Scene &scene) {
     value.getField("lattice_octree",_octree);
     value.getField("lattice_leaf_size",_leafSize);
     value.getField("lattice_node_sigma",_nodeSigma);
+    value.getField("lattice_unified_skip",_unified);
     value.getField("lattice_band_sigma",_bandSigma);
     if (!std::isfinite(_bandSigma) || _bandSigma<=0)
         value.parseError("lattice_band_sigma must be finite and positive");
@@ -385,6 +404,11 @@ void LatticeCubicGpisMedium::fromJson(JsonPtr value, const Scene &scene) {
         value.parseError("lattice_node_sigma must be finite and nonnegative");
     if (_adaptiveSteps!=0 && _adaptiveSteps!=2 && _adaptiveSteps!=4)
         value.parseError("lattice_adaptive_steps must be 0, 2 or 4");
+    if (_unified && (!_prune || _multiResolution || !(_nodeSigma>0)))
+        value.parseError("lattice_unified_skip requires single-level pruning and positive lattice_node_sigma");
+    // Older unified scenes may also request 4/2 look-ahead. That predictor
+    // evaluates remote endpoints, so unified traversal takes precedence.
+    if (_unified) _adaptiveSteps=0;
     if (_multiResolution && _adaptiveSteps)
         value.parseError("lattice_adaptive_steps requires the single lattice");
     if (_prune && !_threeSigmaPruning && (_adaptiveSteps==4 || _nodeSigma>0))
@@ -406,6 +430,7 @@ rapidjson::Value LatticeCubicGpisMedium::toJson(Allocator &allocator) const {
     value.AddMember("lattice_octree",_octree,allocator);
     value.AddMember("lattice_leaf_size",_leafSize,allocator);
     value.AddMember("lattice_node_sigma",_nodeSigma,allocator);
+    if (_unified) value.AddMember("lattice_unified_skip",true,allocator);
     value.AddMember("lattice_band_sigma",_bandSigma,allocator);
     value.AddMember("lattice_adaptive_steps",_adaptiveSteps,allocator);
     value.AddMember("geometry_pruning_mode",
@@ -461,9 +486,12 @@ void LatticeCubicGpisMedium::prepareForRender() {
     }
     if (_nodeSigma>0) {
         if (_kernel) a.noiseSlope=stationarySlopeBound(*_kernel);
-        if (_varying) a.noiseSlope=varyingSlopeBound(*params,_varying->kernel);
-        if (a.gridModel) a.noiseSlope=varyingSlopeBound(*a.gridModel,a.gridModel->kernel);
-        prepareNodeSlopes(a,*_sdfGrid,_varying.get());
+        // For unified traversal the Hermite overshoot is accounted for in
+        // skipBeforeEndpoint. Use the same raw RMS convention for local bounds.
+        const double factor=_unified ? 1.001 : 5.001;
+        if (_varying) a.noiseSlope=varyingSlopeBound(*params,_varying->kernel,factor);
+        if (a.gridModel) a.noiseSlope=varyingSlopeBound(*a.gridModel,a.gridModel->kernel,factor);
+        prepareNodeSlopes(a,*_sdfGrid,_varying.get(),factor);
         // A two-level field uses only the realized bound on each common
         // piece. A single-scale statistical bound would not apply there.
     }
@@ -527,6 +555,7 @@ std::optional<float> LatticeCubicGpisMedium::traceField(const Model &model,PathS
     const Vector travel=eigen(ray.dir());
     const double speed=travel.norm();
     if (!(speed>0) || !std::isfinite(speed)) throw std::invalid_argument("invalid lattice ray direction");
+    Acc::Stats stats(_acceleration.get());
     const Vector direction=travel/speed;
     cg::Random rng(sampler);
     const auto *context=state ? state->pathContext.get() : nullptr;
@@ -640,8 +669,22 @@ std::optional<float> LatticeCubicGpisMedium::traceField(const Model &model,PathS
         if (flight.unconditioned) {
             const auto first=flight.noise.piece(begin);
             const double u=(begin-first.start)/first.width();
+            // At a knot the outgoing left value suffices for the entry sign.
+            // An interior probe needs both endpoints. Keep its cubic and
+            // never issue an early prediction on an already evaluated piece.
+            double entryNoise;
+            if constexpr (!std::is_same_v<Noise,TwoLevelLatticeRayField>) {
+                if (_unified && begin==first.start) {
+                    entryNoise=flight.noise.leftJet(first)[0];
+                } else if (_unified) {
+                    piece=first;
+                    noise=flight.segment(first);
+                    if (stats.dest) ++stats.counts[Acc::Pieces];
+                    entryNoise=CubicDowncrossing::value(noise,u);
+                } else entryNoise=CubicDowncrossing::value(flight.segment(first),u);
+            } else entryNoise=CubicDowncrossing::value(flight.segment(first),u);
             const double field=_sdfGrid->evaluate(vec(flight.origin+begin*flight.direction),nullptr)
-                +CubicDowncrossing::value(flight.segment(first),u);
+                +entryNoise;
             flight.seekUpcrossing=field<0;
             checkEntry=false;
         } else if (_prune) {
@@ -653,7 +696,6 @@ std::optional<float> LatticeCubicGpisMedium::traceField(const Model &model,PathS
         }
     }
     const auto &acc=*_acceleration;
-    Acc::Stats stats(_acceleration.get());
     if (stats.dest) {
         ++stats.counts[Acc::Flights];
         if (!flight.unconditioned) ++stats.counts[Acc::Renewals];
@@ -664,6 +706,8 @@ std::optional<float> LatticeCubicGpisMedium::traceField(const Model &model,PathS
     const double orientation=negative ? -1. : 1.;
     const bool prunePositive=_prune && !negative;
     const bool useNodes=_prune && _nodeSigma>0;
+    const bool legacyNodes=useNodes && !_unified;
+    const bool usePieceBound=!_unified && (prunePositive || signedBand);
     IntervalWindow window;
     double correctionEnd=0.,correctionNorm=0.;
     if constexpr (!std::is_same_v<Noise,TwoLevelLatticeRayField>) {
@@ -696,10 +740,11 @@ std::optional<float> LatticeCubicGpisMedium::traceField(const Model &model,PathS
                 begin=skipped; positiveOnLeft=true; continue;
             }
         }
+        GpisSdfCubicRay::MeanPiece meanPiece;
         if (begin>=piece.end) {
             piece=flight.noise.piece(begin);
             if constexpr (std::is_same_v<Noise,VaryingRayNoise>) {
-                if (useNodes && !checkEntry && begin==piece.start && model.parameters.maxEll>=8*model.kernel.spacing) {
+                if (legacyNodes && !checkEntry && begin==piece.start && model.parameters.maxEll>=8*model.kernel.spacing) {
                     const double margin=double(_nodeSigma)+(begin<correctionEnd ? correctionNorm : 0.);
                     const double jumped=flight.noise.skipKnots(piece,limit,margin,negative,geometry);
                     if (jumped>begin) {
@@ -714,10 +759,43 @@ std::optional<float> LatticeCubicGpisMedium::traceField(const Model &model,PathS
             }
             bool usedJets=false;
             if constexpr (!std::is_same_v<Noise,TwoLevelLatticeRayField>) {
+                // Unified traversal tests only before requesting the right
+                // endpoint. Never bridge an unresolved entry sign
+                // or the special Hermite correction on the launch piece.
+                const double step=flight.noise.kernelSpacing();
+                if (_unified && !checkEntry && (piece.start>0. || flight.unconditioned)) {
+                    const double nextKnot=(piece.cell+1.)*step;
+                    const double firstKnot=piece.end<nextKnot ? nextKnot : (piece.cell+2.)*step;
+                    if (firstKnot<=limit) {
+                        const auto left=flight.noise.leftJet(piece);
+                        meanPiece.limit=piece.end;
+                        const double margin=double(_nodeSigma)+(piece.start<correctionEnd ? correctionNorm : 0.);
+                        const double target=geometry.skipBeforeEndpoint(begin,limit,negative,piece.start,left[0],
+                            firstKnot,step,margin*acc.noiseSlope,acc.factors[0].empty() ? nullptr : &acc.factors,&meanPiece);
+                        if (stats.dest) ++stats.counts[Acc::EarlyTests];
+                        if (target>piece.end) {
+                            if (stats.dest) {
+                                ++stats.counts[Acc::EarlyJumps];
+                                if (begin>piece.start) ++stats.counts[Acc::EarlyPartialJumps];
+                                stats.counts[Acc::EarlyInteriorKnots]+=
+                                    std::uint64_t(std::llround(target/step))-std::uint64_t(piece.cell)-1;
+                                if (!flight.unconditioned) ++stats.counts[Acc::ConditionedJumps];
+                            }
+                            begin=target;
+                            positiveOnLeft=true;
+                            continue;
+                        }
+                        // No correction on this piece. Consume the left jet
+                        // directly instead of resampling its ramp parameters.
+                        if constexpr (std::is_same_v<Noise,VaryingRayNoise>) {
+                            noise=flight.noise.fromLeft(piece,left);
+                            usedJets=true;
+                        }
+                    }
+                }
                 // Predict only whole intervals in a single trilinear cell.
                 // Never bridge the corrected birth, a parameter kink, or a
                 // partial noise interval. Failed tests retain their real jets.
-                const double step=flight.noise.kernelSpacing();
                 if (acc.maxSteps && !checkEntry && begin>=correctionEnd &&
                     piece.cell<std::numeric_limits<int>::max()-5 && begin==piece.cell*step &&
                     piece.end==(piece.cell+1.)*step) {
@@ -786,26 +864,30 @@ std::optional<float> LatticeCubicGpisMedium::traceField(const Model &model,PathS
             }
             if (!usedJets) noise=flight.segment(piece);
             if (stats.dest) ++stats.counts[Acc::Pieces];
-            const double b1=noise[0]+noise[1]/3;
-            const double b2=noise[0]+(2*noise[1]+noise[2])/3;
-            const double b3=CubicDowncrossing::value(noise,1);
-            // In the new signed path retain the direction of the realized
-            // polynomial. The legacy control uses the original absolute bound.
-            if (signedBand || useNodes)
-                cellBound=std::max({-orientation*noise[0],-orientation*b1,-orientation*b2,-orientation*b3});
-            else cellBound=std::max({std::abs(noise[0]),std::abs(b1),std::abs(b2),std::abs(b3)});
-            cellBound+=16*std::numeric_limits<double>::epsilon()*
-                (std::abs(noise[0])+std::abs(noise[1])+std::abs(noise[2])+std::abs(noise[3]));
+            // Only the legacy traversal bounds a noise-only piece. In
+            // unified mode the total-field Bezier test handles this cut.
+            if (usePieceBound) {
+                const double b1=noise[0]+noise[1]/3;
+                const double b2=noise[0]+(2*noise[1]+noise[2])/3;
+                const double b3=CubicDowncrossing::value(noise,1);
+                // In the new signed path retain the direction of the realized
+                // polynomial. The legacy control uses the original absolute bound.
+                if (signedBand || useNodes)
+                    cellBound=std::max({-orientation*noise[0],-orientation*b1,-orientation*b2,-orientation*b3});
+                else cellBound=std::max({std::abs(noise[0]),std::abs(b1),std::abs(b2),std::abs(b3)});
+                cellBound+=16*std::numeric_limits<double>::epsilon()*
+                    (std::abs(noise[0])+std::abs(noise[1])+std::abs(noise[2])+std::abs(noise[3]));
+            }
         }
         const double cellEnd=std::min(limit,piece.end);
-        if ((prunePositive || signedBand) && !checkEntry) {
+        if (usePieceBound && !checkEntry) {
             const double skipped=geometry.skipSigned(begin,cellEnd,cellBound,negative);
             if (skipped>begin) { begin=skipped; positiveOnLeft=true; continue; }
         }
-        Cubic c;
-        const double next=geometry.polynomial(begin,cellEnd,c);
+        Cubic &c=meanPiece.c;
+        const double next=meanPiece.end>begin ? meanPiece.end : geometry.polynomial(begin,cellEnd,c);
         if (!(next>begin)) throw std::runtime_error("lattice_cubic_gpis: voxel traversal stalled");
-        if (useNodes && !checkEntry && !(begin==0 && hit) && geometry.cellEnd(begin)<limit) {
+        if (legacyNodes && !checkEntry && !(begin==0 && hit) && geometry.cellEnd(begin)<limit) {
             // Tighten the stochastic node bound with the *realized* cubic.
             // Its derivative is a quadratic Bezier curve on this piece.
             const double r=-orientation/piece.width();
@@ -824,6 +906,10 @@ std::optional<float> LatticeCubicGpisMedium::traceField(const Model &model,PathS
             if (skipped>begin) {
                 if (stats.dest) {
                     ++stats.counts[Acc::NodeJumps];
+                    if (skipped>(piece.cell+1.)*flight.noise.kernelSpacing()) {
+                        ++stats.counts[Acc::CrossKnots];
+                        if (skipped>geometry.cellEnd(begin)) ++stats.counts[Acc::CrossBoth];
+                    }
                     if (!flight.unconditioned) ++stats.counts[Acc::ConditionedJumps];
                 }
                 begin=skipped; positiveOnLeft=true; continue;
@@ -836,7 +922,7 @@ std::optional<float> LatticeCubicGpisMedium::traceField(const Model &model,PathS
             positiveOnLeft=false;
         }
         const bool negativeEntry=checkEntry && c[0]<0;
-        if (checkEntry && !negativeEntry && _prune && _threeSigmaPruning) {
+        if (!_unified && checkEntry && !negativeEntry && _prune && _threeSigmaPruning) {
             const double skipped=geometry.skipPositive(begin,limit,bound);
             if (skipped>begin) { begin=skipped; checkEntry=false; continue; }
         }
@@ -845,7 +931,17 @@ std::optional<float> LatticeCubicGpisMedium::traceField(const Model &model,PathS
         if (flight.seekUpcrossing) {
             for (double &coefficient : c) coefficient=-coefficient;
         }
-        if (negativeEntry || CubicDowncrossing::first(c,positiveOnLeft,u,visibilityOnly)) {
+        bool crossing=negativeEntry;
+        if (!negativeEntry) {
+            CubicDowncrossing::Stage stage;
+            crossing=CubicDowncrossing::first(c,positiveOnLeft,u,visibilityOnly,stats.dest ? &stage : nullptr);
+            if (stats.dest) {
+                ++stats.counts[Acc::BezierTests];
+                if (stage==CubicDowncrossing::Stage::Bezier) ++stats.counts[Acc::BezierRejects];
+                if (stage==CubicDowncrossing::Stage::Refinement) ++stats.counts[Acc::RootRefinements];
+            }
+        }
+        if (crossing) {
             if (visibilityOnly) return 0.f;
             const double t=begin+u*(next-begin);
             float hitT=float((t-age)/speed);

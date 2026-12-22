@@ -16,7 +16,7 @@ class LatticeCubicGpisMedium final : public ClassicGlobalMedium {
     float _entryStepSize=0.01f;
     bool _prune=true, _threeSigmaPruning=false;
     // Existing scene descriptions retain their original traversal unless opted in.
-    bool _octree=false;
+    bool _octree=false, _unified=false;
     int _leafSize=1, _adaptiveSteps=0;
     float _nodeSigma=0.f, _bandSigma=3.f;
     std::unique_ptr<LatticeAcceleration> _acceleration;
