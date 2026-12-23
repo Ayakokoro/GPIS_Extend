@@ -25,6 +25,7 @@ protected:
     Vec3d _mirrorAlbedo;
     Vec3d _eta, _k;
     bool _forceUnitFresnel;
+    bool _sdfForwardDifference = false;
     double _sigma, _lipschitz, _gradientBound, _trackingStep;
     double _configuredLipschitz, _configuredGradientBound;
 

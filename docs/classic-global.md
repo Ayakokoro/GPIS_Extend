@@ -20,6 +20,22 @@ ctest --test-dir build -C Release -R "^classic_global" --output-on-failure
 渲染器先求最近三角形交点，再把 `ray.farT()` 之前的有限段交给介质采样。
 没有介质事件时到达三角形；反射后以新方向重新计算方向相关消光。
 
+## SDF 梯度
+
+`classic_global` 和 `lattice_cubic_gpis` 在介质对象上共用 `sdf_gradient_mode`。省略时使用原有的 `analytic` 模式。要使用 Xu 的前向差分格式，可将下列字段加入对应的介质对象。
+
+```json
+{
+  "sdf_gradient_mode": "forward_difference"
+}
+```
+
+沿世界空间的三个正轴分别计算 `(μ(p + h eᵢ) − μ(p)) / h`。固定步长 `h = 0.001` 与 Xu 的 `TabulatedMean::dmean_da` 一致，独立于射线步长。三线性 VDB 使用求交时的双精度插值场和相同的边界钳位，结果与 Xu 的单精度网格采样可能有舍入差异。
+
+Classic Global 在消光、法线采样和相位 PDF 中使用选定的 SDF 梯度。前向差分可能跨过体素面，网格追踪会使用全局梯度上界，候选点数可能增加。Lattice 的具体行为见[梯度选项](lattice-acceleration.md#sdf-梯度)。
+
+此选项仅改变均值场 μ 的求导，保留振幅 σ 和相关长度 ℓ 的空间导数。
+
 ## Coffee Mug 的 grid_nonstationary 与 3σ 八叉树
 
 `data/example-scenes/classic-global/coffee-mug.json` 直接引用

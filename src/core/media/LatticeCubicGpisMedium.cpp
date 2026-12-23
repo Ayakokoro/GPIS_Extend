@@ -638,7 +638,10 @@ std::optional<float> LatticeCubicGpisMedium::traceField(const Model &model,PathS
             double observedValue=0, observedDerivative=0;
             Vector observedGradient;
             Vec3d birthMeanGradient;
-            const double m=_sdfGrid->evaluate(vec(flight.origin),(end || _inheritFullGradient) ? &birthMeanGradient : nullptr);
+            const Vec3d birth=vec(flight.origin);
+            const double m=_sdfGrid->evaluate(birth,!_sdfForwardDifference && (end || _inheritFullGradient)
+                                                   ? &birthMeanGradient : nullptr);
+            if (_sdfForwardDifference) birthMeanGradient=meanGradient(birth);
             if (end) {
                 // A seed lookup may fill a cache. Keep those writes local
                 // when several branches turn at the same immutable endpoint.
@@ -671,12 +674,18 @@ std::optional<float> LatticeCubicGpisMedium::traceField(const Model &model,PathS
                     flight.noise.birthTransverseResidual=residual-axis*axis.dot(residual);
                 }
             }
-            // The two along-ray observations are the same in both modes. At a
-            // voxel face, take the axial mean slope from the outgoing piece.
-            GpisSdfCubicRay birthGeometry(*_sdfGrid,flight.origin,flight.direction);
-            Cubic birthMean;
-            const double width=birthGeometry.polynomial(0,flight.noise.piece(0).end,birthMean);
-            flight.condition(observedValue-m,observedDerivative-birthMean[1]/width);
+            // Subtract the same SDF gradient used for the observation.
+            // For analytic derivatives, use the outgoing side at voxel faces.
+            double meanSlope;
+            if (_sdfForwardDifference) {
+                meanSlope=eigen(birthMeanGradient).dot(flight.direction);
+            } else {
+                GpisSdfCubicRay birthGeometry(*_sdfGrid,flight.origin,flight.direction);
+                Cubic birthMean;
+                const double width=birthGeometry.polynomial(0,flight.noise.piece(0).end,birthMean);
+                meanSlope=birthMean[1]/width;
+            }
+            flight.condition(observedValue-m,observedDerivative-meanSlope);
         }
         // A turn before the old direction's first probe retains its endpoint
         // observations, and schedules the first sign test on the new flight.
@@ -1007,9 +1016,20 @@ std::optional<float> LatticeCubicGpisMedium::traceField(const Model &model,PathS
             if (!sample) return hitT;
             const Vector position=flight.origin+t*flight.direction;
             sample->p=Vec3f(vec(position));
-            const double orientedSlope=CubicDowncrossing::slope(c,u)/(next-begin);
-            const double axial=flight.seekUpcrossing ? -orientedSlope : orientedSlope;
-            if (flight.unconditioned && axial>0) {
+            Vector mean=eigen(meanGradient(vec(position)));
+            double axial;
+            if (_sdfForwardDifference) {
+                // The transverse sampler projects out the axial component.
+                // Replace that component too, retaining the realized noise slope.
+                const double s=(t-piece.start)/piece.width();
+                axial=mean.dot(flight.direction)+CubicDowncrossing::slope(noise,s)/piece.width();
+            } else {
+                const double orientedSlope=CubicDowncrossing::slope(c,u)/(next-begin);
+                axial=flight.seekUpcrossing ? -orientedSlope : orientedSlope;
+            }
+            // A forward stencil across a crease can face outwards even
+            // at a downcrossing. Do not clamp it to an inward grazing event.
+            if (axial>0 && (flight.unconditioned || (_sdfForwardDifference && !negativeEntry))) {
                 if (state->distanceDiagnostic)
                     state->distanceDiagnostic->failure="outward_crossing_rejected";
                 // The shadow query already returned the hit. No scattering event
@@ -1019,7 +1039,6 @@ std::optional<float> LatticeCubicGpisMedium::traceField(const Model &model,PathS
             const bool backface=negativeEntry && axial>0;
             const bool observedNormal=!_bsdfPhases.empty() || hasDiffuseMicroMaterial();
             if (backface && observedNormal) return hitT;
-            Vector mean=eigen(meanGradient(vec(position)));
             double sd;
             flight.noise.transverse(piece,t,mean,sd);
             // bounded applies its front-face check immediately to an observed

@@ -122,6 +122,14 @@ void ClassicGlobalMedium::fromJson(JsonPtr value, const Scene &scene)
     JsonSerializable::fromJson(value, scene);
     std::string mediumType="classic_global";
     value.getField("type",mediumType);
+    std::string gradientMode="analytic";
+    if (value.getField("sdf_gradient_mode",gradientMode)) {
+        if (mediumType!="classic_global" && mediumType!="lattice_cubic_gpis")
+            value.parseError("sdf_gradient_mode is supported by classic_global and lattice_cubic_gpis");
+        if (gradientMode!="analytic" && gradientMode!="forward_difference")
+            value.parseError("sdf_gradient_mode must be analytic or forward_difference");
+    }
+    _sdfForwardDifference=gradientMode=="forward_difference";
     // These settings would silently change the intended classic_global law.
     if (mediumType!="lattice_cubic_gpis" && value["phase_function"])
         value.parseError("classic_global does not use 'phase_function', use material and gaussian_process");
@@ -201,6 +209,7 @@ rapidjson::Value ClassicGlobalMedium::toJson(Allocator &allocator) const
         "material", rapidjson::Value(material),
         "tracking_step", _trackingStep, "max_bounces", _maxBounce};
     _classicTracking->save(result);
+    if (_sdfForwardDifference) result.add("sdf_gradient_mode",std::string("forward_difference"));
     if (_configuredLipschitz >= 0.0) result.add("sdf_lipschitz", _configuredLipschitz);
     if (_configuredGradientBound >= 0.0) result.add("gradient_bound", _configuredGradientBound);
     return result;
@@ -297,6 +306,11 @@ void ClassicGlobalMedium::prepareMeanForRender()
         throw std::runtime_error("classic_global: supplied bounds are smaller than the certified SDF bounds");
     _lipschitz = _configuredLipschitz >= 0.0 ? _configuredLipschitz : automaticBound;
     _gradientBound = _configuredGradientBound >= 0.0 ? _configuredGradientBound : automaticBound;
+    // Each forward difference is bounded by the Lipschitz constant, but
+    // the three components can sample different slopes. The trilinear grid
+    // already bounds each world component independently using edge extrema.
+    if (_sdfForwardDifference && !_sdfGrid)
+        _gradientBound=std::max(_gradientBound,std::sqrt(3.0)*_lipschitz);
     if (!std::isfinite(_lipschitz) || !std::isfinite(_gradientBound))
         throw std::runtime_error("classic_global: non-finite SDF bounds");
 }
@@ -317,10 +331,30 @@ Vec3d ClassicGlobalMedium::meanGradient(const Vec3d &p) const
 {
     if (!eigen(p).allFinite()) throw std::runtime_error("classic_global: non-finite query position");
     Vec3d g;
+    if (_sdfForwardDifference) {
+        // TabulatedMean::dmean_da uses this world-space stencil. Use the
+        // same double-precision, clamped field as the cubic ray traversal.
+        constexpr double h=0.001;
 #if OPENVDB_AVAILABLE
-    if (_sdfGrid) _sdfGrid->evaluate(p, &g); else
+        if (_sdfGrid) {
+            for (int i=0;i<3;++i)
+                g[i]=_sdfGrid->valueDifference(eigen(p),h*Eigen::Vector3d::Unit(i))/h;
+        } else
 #endif
-    g = _mean->dmean_da(p);
+        {
+            const double m=meanValue(p);
+            for (int i=0;i<3;++i) {
+                Vec3d q=p;
+                q[i]+=h;
+                g[i]=(meanValue(q)-m)/h;
+            }
+        }
+    } else {
+#if OPENVDB_AVAILABLE
+        if (_sdfGrid) _sdfGrid->evaluate(p, &g); else
+#endif
+        g = _mean->dmean_da(p);
+    }
     if (!eigen(g).allFinite()) throw std::runtime_error("classic_global: undefined SDF gradient");
     if (g.length() > _gradientBound*(1.0 + 1e-5) + 1e-12)
         throw std::runtime_error("classic_global: SDF gradient exceeds gradient_bound");
@@ -346,7 +380,8 @@ ClassicGlobal::PointStatistics ClassicGlobalMedium::pointStatistics(const Vec3d 
 #if OPENVDB_AVAILABLE
     if (_classicTracking->grid) {
         Vec3d g;
-        const double m=_sdfGrid->evaluate(p,&g);
+        const double m=_sdfGrid->evaluate(p,_sdfForwardDifference ? nullptr : &g);
+        if (_sdfForwardDifference) g=meanGradient(p);
         return _classicTracking->grid->statistics(p,m,eigen(g));
     }
 #endif
@@ -489,9 +524,10 @@ double ClassicGlobalMedium::trackGrid(PathSampleGenerator &sampler,const Ray &ra
             const double pad=1e-12*_sdfGrid->magnitudeBound;
             const double low=std::min({b0,b1,b2,b3})-pad;
             const double high=std::max({b0,b1,b2,b3})+pad;
-            // Only the downcrossing rate is needed. Bound -w.grad(mu)
-            // directly, using the three quadratic derivative controls.
-            const double descent=std::max({0.0,-c[1],-c[1]-c[2],-c[1]-2*c[2]-3*c[3]})/length
+            // Forward samples may cross a voxel face. Only the analytic
+            // slope is bounded by this cell's three derivative controls.
+            const double descent=_sdfForwardDifference ? _gradientBound :
+                std::max({0.0,-c[1],-c[1]-c[2],-c[1]-2*c[2]-3*c[3]})/length
                 +1.e-10*_gradientBound;
             const double middle=begin+0.5*(end-begin);
             const Vec3d center=vec(origin+middle*direction);
@@ -521,8 +557,9 @@ double ClassicGlobalMedium::trackGrid(PathSampleGenerator &sampler,const Ray &ra
         while (clock.advanceFromOffset(rng,maximum*speed,begin,end,offset,candidate)) {
             const double u=offset/(end-begin);
             const double mean=((c[3]*u+c[2])*u+c[1])*u+c[0];
-            const double slope=((3.0*c[3]*u+2.0*c[2])*u+c[1])/((end-begin)*speed);
             const Vec3d p=vec(origin+candidate*direction);
+            const double slope=_sdfForwardDifference ? w.dot(eigen(meanGradient(p))) :
+                ((3.0*c[3]*u+2.0*c[2])*u+c[1])/((end-begin)*speed);
             double hazard=0.0;
             if (_ndf) {
                 if (!tracking.outside(mean/_sigma))

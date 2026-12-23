@@ -1312,6 +1312,40 @@ void testParameterFields() {
     require(rejected,"unequal local widths must be rejected");
 }
 
+void testForwardGradient(const LatticeCubicGpisMedium &twoLevel) {
+    auto config=serialize(twoLevel);
+    require(!config.contains("sdf_gradient_mode"),"analytic gradient is implicit");
+    // Move the zero just below the crease at z=2. The ray hits the same
+    // cubic, but the forward stencil reaches across the crease.
+    config["gaussian_process"]["mean"]["offset"]=-1.99925;
+    config["gaussian_process"]["mean"]["scale"]=1000;
+    config["sdf_gradient_mode"]="analytic";
+    auto analytic=loadJson(config.dump());
+    config["sdf_gradient_mode"]="forward_difference";
+    const auto saved=serialize(*loadJson(config.dump()));
+    require(saved.at("sdf_gradient_mode")=="forward_difference","forward gradient serialization");
+    auto forward=loadJson(saved.dump());
+    const Vec3d p(0.,0.,1.99925);
+    close(analytic->meanGradient(p).z(),1000.,1e-7,"analytic slope at crease");
+    close(forward->meanGradient(p).z(),500.,1e-6,"forward slope across crease");
+    const Ray ray(Vec3f(0.f,0.f,2.f),Vec3f(.6f,0.f,-.8f),0,.01f);
+    auto a=sampler(12), b=sampler(12);
+    auto stateA=freshState(),stateB=freshState();
+    MediumSample hitA,hitB;
+    require(analytic->sampleDistance(a,ray,stateA,hitA) && !hitA.exited &&
+            forward->sampleDistance(b,ray,stateB,hitB) && !hitB.exited,"forward-gradient test surface");
+    const auto ea=std::dynamic_pointer_cast<const FpGradientEventContext>(hitA.eventContext);
+    const auto eb=std::dynamic_pointer_cast<const FpGradientEventContext>(hitB.eventContext);
+    require(ea && eb && ea->position==eb->position,"forward gradients preserve first intersection");
+    const Vec3d point(eb->position.x(),eb->position.y(),eb->position.z());
+    const Vec3d delta=forward->meanGradient(point)-analytic->meanGradient(point);
+    require(delta.z()<-100.,"stencil must cross the crease");
+    ConditionalGpis::Random randomA(a),randomB(b);
+    const Eigen::Vector3d change=eb->gradient->sample(randomB)-ea->gradient->sample(randomA);
+    require((change-Eigen::Vector3d(delta.x(),delta.y(),delta.z())).norm()<1.e-6,
+            "forward SDF gradient applies to both axial and transverse components");
+}
+
 void testVarying(const LatticeCubicGpisMedium &plain,const LatticeCubicGpisMedium &pruned) {
     const Ray whole(Vec3f(0.f,0.f,2.f),Vec3f(0.f,0.f,-1.f),0,3);
     for (unsigned i=0;i<64;++i) {
@@ -1380,6 +1414,9 @@ int main(int argc,char **argv) try {
     };
     const auto twoLevelPlain=loadTwoLevel(false),twoLevelPruned=loadTwoLevel(true);
     testVarying(*twoLevelPlain,*twoLevelPruned);
+    testForwardGradient(*twoLevelPlain);
+    const std::string forwardMode=R"("sdf_gradient_mode":"forward_difference",)";
+    testVarying(*loadTwoLevel(false,forwardMode),*loadTwoLevel(true,forwardMode));
     require(!varyingPlain->toJson(doc.GetAllocator()).HasMember("lattice_multiresolution"),
             "existing single-resolution scenes retain their serialization");
     require(twoLevelPruned->toJson(doc.GetAllocator())["lattice_multiresolution"].GetBool(),

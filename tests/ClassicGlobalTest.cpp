@@ -287,9 +287,14 @@ void gridNonstationary(const std::filesystem::path &directory)
     const auto plain = make(R"(,"tracking_band_mode":"exterior","tracking_octree":false)");
     const auto shell = make(R"(,"tracking_octree":true,"tracking_band_mode":"two_sided",
                                "tracking_band_sigma":2.5,"tracking_leaf_size":2)");
+    const auto forward = make(R"(,"tracking_octree":true,"sdf_gradient_mode":"forward_difference")");
     constexpr double z0=3.125, sigma=12./1024., ell=0.125;
     const Vec3d center(2.0,1.5,z0), w(0.0,0.0,-1.0);
     close(full->pointStatistics(center).sigma,sigma,1e-12,"surface amplitude");
+    // The positive-Z difference crosses the low clamp face at z=0.5.
+    const Vec3d edge(2.0,1.5,0.4995);
+    close(full->pointStatistics(edge).gradientMean.z(),0.,1e-9,"analytic slope outside clamp");
+    close(forward->pointStatistics(edge).gradientMean.z(),1./sigma,1e-8,"grid statistics use forward SDF slope");
     close(full->pointStatistics(Vec3d(3,1.5,z0)).sigma,16./512.,1e-12,"threshold uses volume amplitude");
     close(full->extinction(Vec3d(2,1.5,5.5),w),0,0,"zero amplitude in positive exterior is vacuum");
 
@@ -309,6 +314,9 @@ void gridNonstationary(const std::filesystem::path &directory)
     expectedCov(0,0)+=1.5*dl*dl/(l*l);
     require((jet.gradientMean-expectedMean).norm()<1e-8,"amplitude derivative and world SDF gradient");
     require((jet.gradientCovariance-expectedCov).norm()<1e-8,"length derivative in conditional covariance");
+    const auto fd=forward->pointStatistics(p);
+    require((fd.gradientMean-expectedMean).norm()<1e-8 && (fd.gradientCovariance-expectedCov).norm()<1e-8,
+            "forward SDF mode retains amplitude and length gradients");
     const Eigen::Vector3d wi(0,0,-1), wo(0,0,1);
     const ClassicGlobal::GaussianNdf expectedNdf(expectedCov);
     close(tree->phasePdf(p,wi,wo),expectedNdf.phasePdf(expectedMean,wi,wo),1e-8,"grid VNDF at split");
@@ -402,7 +410,56 @@ void sdfGrid(const std::filesystem::path &directory)
     close(g.y(), 4.0/3.0, 1e-6, "SDF world gradient y");
     close(g.z(), -1.5, 1e-6, "SDF world gradient z");
     close(medium->meanGradient(Vec3d(-100.0,11.5,22.0)).x(), 0.0, 0.0, "clamped SDF derivative");
+    const auto fd=makeMedium(mean,R"(,"sdf_gradient_mode":"forward_difference")");
+    close(fd->meanGradient(Vec3d(4.9995,11.5,22.0)).x(),0.5,1e-8,"forward step is in world units");
+    close(fd->meanGradient(p).z(),-1.5,1e-8,"forward SDF scale and transform");
+    bool rejected=false;
+    try { makeMedium(mean,R"(,"sdf_gradient_mode":"invalid")"); }
+    catch (const std::exception &) { rejected=true; }
+    require(rejected,"reject invalid SDF gradient mode");
     // Only this generated SDF is an input resource; no density or majorant file.
+}
+
+void forwardTracking(const std::filesystem::path &directory)
+{
+    // The ray stays in a flat cell, but the forward stencil reaches the
+    // adjacent ramp. A bound from the flat cubic alone would be invalid.
+    const auto path=directory/"classic-forward-ramp.vdb";
+    auto grid=openvdb::FloatGrid::create(0.f);
+    grid->setName("sdf");
+    auto access=grid->getAccessor();
+    for (int z=0;z<10;++z) for (int y=0;y<10;++y) for (int x=0;x<10;++x)
+        access.setValue(openvdb::Coord(x,y,z),float(std::max(0,z-5)));
+    openvdb::io::File file(path.string());
+    file.write(openvdb::GridPtrVec{grid}); file.close();
+    const std::string mean=R"({"type":"tabulated","grid":{"type":"vdb","file":")"+
+        path.generic_string()+R"(","density_name":"sdf","emission_name":"","normalize_size":false,
+        "request_sdf":false,"interpolate":"linear","transform":{"scale":0.001}}})";
+    const auto m=makeMedium(mean,R"(,"sdf_gradient_mode":"forward_difference",
+        "tracking_octree":true,"tracking_band_mode":"two_sided","tracking_leaf_size":1)");
+    rapidjson::Document doc;
+    const auto saved=m->toJson(doc.GetAllocator());
+    require(std::string(saved["sdf_gradient_mode"].GetString())=="forward_difference","serialize forward mode");
+    const Vec3d p(.005,.005,.0045),w(0.,0.,-1.);
+    close(m->meanGradient(p).z(),500.,.002,"forward slope reaches the next cell");
+    close(m->extinction(p,w),500.*std::sqrt(2./Pi),.003,"forward slope in extinction");
+    const Ray ray(Vec3f(.005f),Vec3f(w),0,.001f);
+    IndependentPathSampler rng(173,false);
+    constexpr int count=4096;
+    double exits=0,transmission=0;
+    for (int i=0;i<count;++i) {
+        rng.startPath(0,i);
+        Medium::MediumState state{}; state.reset();
+        MediumSample hit{};
+        require(m->sampleDistance(rng,ray,state,hit),"sample across forward stencil");
+        exits+=hit.exited;
+        transmission+=m->transmittance(rng,ray,false,true,&state).x();
+    }
+    // Mean descent is 500 over length 0.001. Unit Gaussian smoothing of
+    // the positive part changes the integrated rate by less than 0.001.
+    const double expected=std::exp(-.5*std::sqrt(2./Pi));
+    close(exits/count,expected,.035,"forward gradient in collision tracking");
+    close(transmission/count,expected,.035,"forward gradient in shadow tracking");
 }
 #endif
 }
@@ -415,6 +472,7 @@ int main(int argc, char **argv)
         const auto directory = argc > 1 ? std::filesystem::path(argv[1]) : std::filesystem::current_path();
         sdfGrid(directory);
         gridNonstationary(directory);
+        forwardTracking(directory);
 #endif
         std::cout << "classic_global tests passed\n";
         return 0;
