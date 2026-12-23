@@ -11,6 +11,52 @@
 
 namespace Tungsten {
 
+struct LatticeBirthJet {
+    double value, slope; // Full geometric derivative per unit world distance.
+    double parameterSlope; // Contribution omitted from a frozen observation.
+};
+
+// Shared by trilinear grid and procedural noise.
+struct LatticeParameterSample {
+    using V=Eigen::Vector3d;
+    LatticeNoiseParameters p;
+    V sigmaGradient,ellGradient;
+
+    double parameterSlope(const LatticeParameterResponse &r,const V &direction) const {
+        // Match the order of the world-space projection at a scattering event.
+        return (r.sigma*sigmaGradient+r.ell*ellGradient).dot(direction);
+    }
+
+    LatticeBirthJet condition(NonstationaryLatticeGaussianRay &ray,const V &direction,
+                              double value,std::optional<double> derivative,bool frozen) const {
+        ray.condition(p.forGradient(frozen),value,derivative);
+        if (!frozen || !derivative || (sigmaGradient.isZero(0.) && ellGradient.isZero(0.))) {
+            const auto left=ray.knot(0.,p);
+            return {left[0],left[1],0.};
+        }
+        LatticeParameterResponse r;
+        const auto left=ray.birthKnot(p,r);
+        return {left[0],left[1],parameterSlope(r,direction)};
+    }
+
+    void transverse(const NonstationaryLatticeGaussianKernel &kernel,
+                    const NonstationaryLatticeGaussianRay &ray,double t,V &mean,double &sd) const {
+        const bool varying=!sigmaGradient.isZero(0.) || !ellGradient.isZero(0.);
+        double ds=0.,de=0.,variance=0.;
+        kernel.forEachKnot(t,p,[&](std::int64_t j,double b,double,double dbds,double dbde) {
+            if (varying) {
+                const double z=ray.coefficient(j);
+                ds+=dbds*z;
+                de+=dbde*z;
+            }
+            const double w=b/p.ell;
+            variance+=w*w;
+        });
+        mean+=ds*sigmaGradient+de*ellGradient;
+        sd=std::sqrt(variance);
+    }
+};
+
 // World-space covariance parameters along a ray.
 class LatticeNonstationaryParameters {
     using V = Eigen::Vector3d;
@@ -115,6 +161,9 @@ public:
         ParameterJet sigma,ell;
         LatticeNoiseParameters along(const V &dir) const {
             return {sigma.value,ell.value,eigen(sigma.gradient).dot(dir),eigen(ell.gradient).dot(dir)};
+        }
+        LatticeParameterSample projected(const V &dir) const {
+            return {along(dir),eigen(sigma.gradient),eigen(ell.gradient)};
         }
     };
     Jet sample(const V &origin, const V &dir, double t, int side) const {
@@ -234,23 +283,7 @@ public:
     void transverse(const NonstationaryLatticeGaussianKernel &kernel,
                     const NonstationaryLatticeGaussianRay &ray,
                     const V &origin, const V &direction, double t, V &mean, double &sd) const {
-        const auto jet = sample(origin,direction,t,1);
-        const auto local = jet.along(direction);
-        const V amplitudeGradient = eigen(jet.sigma.gradient);
-        const V widthGradient = eigen(jet.ell.gradient);
-        const bool varying = amplitudeGradient.squaredNorm()+widthGradient.squaredNorm()>0.;
-        double responseSigma=0, responseEll=0, variance=0;
-        kernel.forEachKnot(t,local,[&](std::int64_t i,double b,double,double dSigma,double dEll) {
-            if (varying) {
-                const double z = ray.coefficient(i);
-                responseSigma += dSigma*z;
-                responseEll += dEll*z;
-            }
-            const double w = b/local.ell;
-            variance += w*w;
-        });
-        mean += responseSigma*amplitudeGradient + responseEll*widthGradient;
-        sd = std::sqrt(variance);
+        sample(origin,direction,t,1).projected(direction).transverse(kernel,ray,t,mean,sd);
     }
 };
 }

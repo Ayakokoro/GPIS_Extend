@@ -27,15 +27,11 @@ class GridLatticeRayField {
     using Jet=std::array<double,2>;
     mutable double _nextTime=std::numeric_limits<double>::quiet_NaN();
     mutable Jet _nextJet{};
-    struct Sample {
-        LatticeNoiseParameters p;
-        V sigmaGradient,ellGradient;
-    };
 
     // A cell owns its outgoing left jet and incoming right jet. The probe
     // only determines which side supplies the gradient. Both jets evaluate
     // at the same t, including a face coincident with a lattice knot.
-    Sample sample(double t,int side) const {
+    LatticeParameterSample sample(double t,int side) const {
         const double probe=side<0 ? std::nextafter(t,-std::numeric_limits<double>::infinity()) : t;
         const auto cell=_cells.cellIndices(probe);
         const auto &g=_model.mean;
@@ -145,22 +141,14 @@ public:
         end=limit;
         return absoluteBound();
     }
-    void condition(double value,std::optional<double> derivative,bool frozen=false) {
-        _nextTime=std::numeric_limits<double>::quiet_NaN();
-        realization.condition(at(0.,1).forGradient(frozen),value,derivative);
+    LatticeBirthJet condition(double value,std::optional<double> derivative,bool frozen=false) {
+        const auto birth=sample(0.,1).condition(realization,_direction,value,derivative,frozen);
+        _nextTime=0.;
+        _nextJet={birth.value,birth.slope};
+        return birth;
     }
     void transverse(const LatticeNoisePiece &piece,double t,V &mean,double &sd) const {
-        const auto s=sample(t,t==piece.end ? -1 : 1);
-        double ds=0,de=0,variance=0;
-        _model.kernel.forEachKnot(t,s.p,[&](std::int64_t j,double b,double,double dbds,double dbde) {
-            const double z=realization.coefficient(j);
-            ds+=dbds*z;
-            de+=dbde*z;
-            const double w=b/s.p.ell;
-            variance+=w*w;
-        });
-        mean+=ds*s.sigmaGradient+de*s.ellGradient;
-        sd=std::sqrt(variance);
+        sample(t,t==piece.end ? -1 : 1).transverse(_model.kernel,realization,t,mean,sd);
     }
 };
 }

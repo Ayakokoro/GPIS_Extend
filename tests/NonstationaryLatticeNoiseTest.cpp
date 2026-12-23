@@ -181,6 +181,24 @@ void checkZeroAmplitude(const Kernel &kernel) {
     mixed.transverse(0.,crease,ds,de,sd);
     check(sd==0. && de==0. && std::abs(ds*crease.sigmaSlope-.012)<1e-7,
           "transverse amplitude response at zero variance");
+    LatticeParameterResponse response;
+    const auto birth=ray.birthKnot(crease,response);
+    check(birth==RayNoise(kernel,149).knot(0.,crease) &&
+          birth[1]==response.sigma*crease.sigmaSlope && response.ell==0.,
+          "single-level birth keeps the ramp slope at zero amplitude");
+    const auto jet=mixed.endpoint(0.,crease,1,&response);
+    check(response.sigma==ds && response.ell==de && jet.slope==ds*crease.sigmaSlope,
+          "two-level birth must retain the amplitude response at zero variance");
+    const Params tangent{0.,crease.ell,0.,crease.ellSlope};
+    mixed.endpoint(0.,tangent,1,&response);
+    check(response.sigma==ds && response.ell==0.,"a full response survives a tangent ray");
+    mixed.transverse(0.,tangent,ds,de,sd,true);
+    check(ds==0. && de==0. && sd==0.,"a frozen tangent has no axial response");
+    const Params plateau{.03,.077,0.,0.};
+    double spread;
+    mixed.transverse(.03,plateau,ds,de,spread);
+    mixed.transverse(.03,plateau,ds,de,sd,true);
+    check(sd==spread && sd>0. && ds==0. && de==0.,"frozen plateau keeps transverse variance");
     const Kernel zero(.032,.1,0.,0.,.05);
     const TwoLevelLatticeKernel zeroTwo(.05,.032,.1,0.,0.,.05);
     check(RayNoise(zero,149).absoluteBound()==0. && TwoLevelLatticeRay(zeroTwo,149).absoluteBound()==0.,

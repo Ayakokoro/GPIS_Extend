@@ -113,18 +113,25 @@ public:
     }
     double absoluteBound() const { return _ray.absoluteBound(); }
     double boundUntil(double,double limit,double &end) const { end=limit; return absoluteBound(); }
-    void condition(double value,std::optional<double> derivative,bool frozen=false) {
-        _cachedEnd.reset();
-        _ray.condition(at(0,1).forGradient(frozen),value,derivative);
+    LatticeBirthJet condition(double value,std::optional<double> derivative,bool frozen=false) {
+        auto s=_model.parameters.sample(_origin,_direction,0.,1).projected(_direction);
+        snapWidthAtCut(0.,s.p);
+        _ray.condition(s.p.forGradient(frozen),value,derivative);
+        // The outgoing side at an octave crease still depends on ellSlope.
+        // Keep this geometric jet for the first segment, even if the
+        // observation used constant weights.
+        LatticeParameterResponse r;
+        const bool needResponse=frozen && derivative && s.p.hasAxialResponse();
+        _endJet=_ray.endpoint(0.,s.p,1,needResponse ? &r : nullptr);
+        _cachedEnd=0.;
+        return {_endJet.value,_endJet.slope,needResponse ? s.parameterSlope(r,_direction) : 0.};
     }
-    void transverse(const LatticeNoisePiece &,double t,V &mean,double &sd) const {
-        const auto jet=_model.parameters.sample(_origin,_direction,t,1);
-        auto p=jet.along(_direction);
-        snapWidthAtCut(t,p);
+    void transverse(const LatticeNoisePiece &,double t,V &mean,double &sd,bool axialOnly=false) const {
+        auto s=_model.parameters.sample(_origin,_direction,t,1).projected(_direction);
+        snapWidthAtCut(t,s.p);
         double dSigma,dEll;
-        _ray.transverse(t,p,dSigma,dEll,sd);
-        mean+=dSigma*V(jet.sigma.gradient.x(),jet.sigma.gradient.y(),jet.sigma.gradient.z())
-              +dEll*V(jet.ell.gradient.x(),jet.ell.gradient.y(),jet.ell.gradient.z());
+        _ray.transverse(t,s.p,dSigma,dEll,sd,axialOnly);
+        mean+=dSigma*s.sigmaGradient+dEll*s.ellGradient;
     }
 };
 }

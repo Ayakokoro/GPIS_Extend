@@ -135,9 +135,12 @@ public:
         double value,slope;
         bool atOctaveCrease;
     };
-    EndpointJet endpoint(double t,const LatticeNoiseParameters &p,int side) const {
+    EndpointJet endpoint(double t,const LatticeNoiseParameters &p,int side,
+                         LatticeParameterResponse *response=nullptr) const {
         const auto b=_kernel.blend(p.ell,(p.ellSlope>0 ? side : p.ellSlope<0 ? -side : 0));
-        if (p.sigma==0 && p.sigmaSlope==0) return {0.,0.,b.atBoundary && p.ellSlope!=0.};
+        // The amplitude partial can be nonzero even when the axial jet vanishes.
+        if (!response && p.sigma==0 && p.sigmaSlope==0)
+            return {0.,0.,b.atBoundary && p.ellSlope!=0.};
         const auto fine=_kernel.coordinate(t,b.lowEll);
         auto coarse=fine;
         if (_kernel.dyadic && fine.u==0. && fine.cell>=0) {
@@ -151,6 +154,7 @@ public:
         const auto hi=evaluateLayer(b.level+1,b.highEll,coarse);
         const double unit=b.lowWeight*lo.value+b.highWeight*hi.value;
         const double width=b.lowDerivative*lo.value+b.highDerivative*hi.value;
+        if (response) *response={unit,p.sigma*width};
         return {p.sigma*unit,p.sigmaSlope*unit+p.sigma*(p.ellSlope*width+
                 b.lowWeight*lo.slope+b.highWeight*hi.slope),b.atBoundary && p.ellSlope!=0.};
     }
@@ -172,15 +176,21 @@ public:
     }
 
     void transverse(double t,const LatticeNoiseParameters &p,double &responseSigma,
-                    double &responseEll,double &sd) const {
+                    double &responseEll,double &sd,bool axialOnly=false) const {
         const auto b=_kernel.blend(p.ell,(p.ellSlope>0)-(p.ellSlope<0));
-        const double lo=evaluateLayer(b.level,b.lowEll,_kernel.coordinate(t,b.lowEll)).value;
-        const double hi=evaluateLayer(b.level+1,b.highEll,_kernel.coordinate(t,b.highEll)).value;
-        responseSigma=b.lowWeight*lo+b.highWeight*hi;
-        responseEll=p.sigma*(b.lowDerivative*lo+b.highDerivative*hi);
+        const auto fine=_kernel.coordinate(t,b.lowEll),coarse=_kernel.coordinate(t,b.highEll);
+        if (axialOnly && !p.hasAxialResponse()) {
+            // On a plateau or a tangent ray only the random spread matters.
+            responseSigma=responseEll=0.;
+        } else {
+            const double lo=evaluateLayer(b.level,b.lowEll,fine).value;
+            const double hi=evaluateLayer(b.level+1,b.highEll,coarse).value;
+            responseSigma=b.lowWeight*lo+b.highWeight*hi;
+            responseEll=p.sigma*(b.lowDerivative*lo+b.highDerivative*hi);
+        }
         const auto &shape=_kernel._shape;
-        const double lowSD=b.lowWeight*shape.transverseStddev(_kernel.coordinate(t,b.lowEll).u)/b.lowEll;
-        const double highSD=b.highWeight*shape.transverseStddev(_kernel.coordinate(t,b.highEll).u)/b.highEll;
+        const double lowSD=b.lowWeight*shape.transverseStddev(fine.u)/b.lowEll;
+        const double highSD=b.highWeight*shape.transverseStddev(coarse.u)/b.highEll;
         sd=p.sigma*std::hypot(lowSD,highSD);
     }
 
@@ -198,6 +208,7 @@ public:
             _bound=_kernel.controlBound(prior.absoluteBound(),prior.absoluteSlopeBound());
             return;
         }
+        _layers.reserve(2);
         const auto blend=_kernel.blend(p.ell,(p.ellSlope>0)-(p.ellSlope<0));
         const std::array<double,2> ell{blend.lowEll,blend.highEll};
         const std::array<double,2> w{blend.lowWeight,blend.highWeight};

@@ -5,6 +5,11 @@
 
 namespace Tungsten {
 
+// Partials of the realized noise value at a fixed ray distance.
+struct LatticeParameterResponse {
+    double sigma=0., ell=0.;
+};
+
 // Physical amplitude and length scale, with their one-sided derivatives per
 // unit world distance on this ray.
 struct LatticeNoiseParameters {
@@ -12,6 +17,10 @@ struct LatticeNoiseParameters {
 
     LatticeNoiseParameters forGradient(bool frozen) const {
         return frozen ? LatticeNoiseParameters{sigma,ell,0.,0.} : *this;
+    }
+
+    bool hasAxialResponse() const {
+        return sigmaSlope!=0. || (sigma!=0. && ellSlope!=0.);
     }
 
     bool valid() const {
@@ -190,16 +199,22 @@ class NonstationaryLatticeGaussianRay : private LatticeGaussianSamples {
         // still need the amplitude partial derivative on a ramp plane.
         if (p.sigma==0 && p.sigmaSlope==0 && p.valid() && std::abs(t/_kernel.spacing)<0x1p52)
             return {};
+        return convolve(t,p,[](double,double,double) {});
+    }
+
+    template<class Partial>
+    Endpoint convolve(double t,const LatticeNoiseParameters &p,Partial &&accumulate) const {
         if (evaluationCounter) ++*evaluationCounter;
         Endpoint e;
         // Variable-width kernels can expand at either side of the active
         // window. Include the possible extra tap at either support edge.
         const double span=2*_kernel.radiusInEll*p.ell/_kernel.spacing;
         if (span>125.) reserveWindow(std::size_t(std::min(65536.,span+3.)));
-        _kernel.forEachKnot(t,p,[&](std::int64_t j,double b,double d,double,double) {
+        _kernel.forEachKnot(t,p,[&](std::int64_t j,double b,double d,double ds,double de) {
             const double z=coefficient(j);
             e.value+=b*z;
             e.slope+=d*z;
+            accumulate(ds,de,z);
         });
         _lastT=t; _lastParameters=p; _lastEndpoint=e;
         return e;
@@ -287,6 +302,17 @@ public:
     // Total slope is per unit world distance, before Hermite scaling.
     std::array<double,2> knot(double t,const LatticeNoiseParameters &p) const {
         const auto e=evaluate(t,p);
+        return {e.value,e.slope};
+    }
+
+    // At birth the observation may omit parameter derivatives, but the
+    // outgoing cubic still needs the full jet. Accumulate both in one pass.
+    std::array<double,2> birthKnot(const LatticeNoiseParameters &p,LatticeParameterResponse &response) const {
+        response={};
+        const auto e=convolve(0.,p,[&](double ds,double de,double z) {
+            response.sigma+=ds*z;
+            response.ell+=de*z;
+        });
         return {e.value,e.slope};
     }
 

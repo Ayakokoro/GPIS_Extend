@@ -546,12 +546,16 @@ void testGridParameters(const fs::path &path) {
         GridLatticeRayField field(model,V(0,0,(z+.5)/16.),V::UnitZ(),743);
         const auto p=field.at(0.,1);
         if (p.ellSlope==0.) continue;
-        field.condition(.01,-.15,true);
+        const auto birth=field.condition(.01,-.15,true);
         const auto first=field.piece(0.);
         const auto c=field.segment(first);
         V response=V::Zero();
         double sd;
         field.transverse(first,0.,response,sd);
+        const auto reference=field.realization.segment(first.start,first.end,p,field.at(first.end,-1));
+        require(c==reference && birth.value==c[0] && birth.slope*first.width()==c[1],
+                "frozen grid caches the full outgoing jet");
+        close(birth.parameterSlope,response.z(),0.,"frozen grid reuses parameter derivatives");
         close(c[0],.01,1e-9,"frozen grid birth value");
         close(c[1]/first.width()-response.z(),-.15,1e-8,"frozen grid birth derivative");
         testedWidthChange=true;
@@ -1256,6 +1260,25 @@ void testParameterFields() {
     const auto &boundary=dyadic.levelPlanes.front();
     close(boundary.ell,.18,1e-12,"first dyadic transition");
     close(dyadic.parameters.at(origin,forward,boundary.coordinate,1).ell,boundary.ell,1e-12,"invert length ramp");
+    // At an exact level transition the frozen observation and the outgoing
+    // curve can use different octave pairs. Compare to an uncached ray.
+    for (const auto *model : {&twoLevel,&dyadic}) for (int sign : {-1,1}) {
+        const V o(0.,0.,model->levelPlanes.front().coordinate), d=sign*forward;
+        TwoLevelLatticeRayField field(*model,o,d,711);
+        const auto first=field.piece(0.);
+        const auto p=field.at(0.,1);
+        TwoLevelLatticeRay reference(model->kernel,711);
+        reference.condition(p.forGradient(true),.042,-.51);
+        const auto jet=reference.endpoint(0.,p,1);
+        const auto birth=field.condition(.042,-.51,true);
+        require(birth.value==jet.value && birth.slope==jet.slope,"cache outgoing side at octave crease");
+        V response=V::Zero();
+        double sd;
+        field.transverse(first,0.,response,sd);
+        close(birth.parameterSlope,response.dot(d),0.,"frozen octave derivative projection");
+        const auto c=field.segment(first);
+        require(c[0]==jet.value && c[1]==jet.slope*first.width(),"frozen crease geometry");
+    }
     for (int sign : {1,-1}) {
         const V o=sign==1 ? origin : reverseOrigin;
         const V d=double(sign)*forward;
@@ -1401,12 +1424,14 @@ void testFrozenGradient(const LatticeCubicGpisMedium &twoLevel) {
         require((change-response).norm()<1e-9,"remove only the two parameter gradients");
     }
     TwoLevelLatticeRayField field(model,V(0,0,.6),direction,711);
-    field.condition(.01,-.15,true);
+    const auto birth=field.condition(.01,-.15,true);
     const auto first=field.piece(0.);
     const auto c=field.segment(first);
     V response=V::Zero();
     double sd;
     field.transverse(first,0.,response,sd);
+    require(birth.value==c[0] && birth.slope*first.width()==c[1],"frozen geometric birth jet");
+    close(birth.parameterSlope,response.dot(direction),0.,"frozen birth projection");
     close(c[0],.01,1e-6,"frozen conditioning preserves the value");
     close(c[1]/first.width()-response.dot(direction),-.15,1e-5,"condition on the frozen derivative");
 }

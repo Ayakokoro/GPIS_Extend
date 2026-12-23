@@ -211,9 +211,6 @@ struct StationaryRayNoise {
     Cubic segment(const NoisePiece &p) const { return realization.segment(p.cell); }
     double absoluteBound() const { return realization.absoluteBound(); }
     double boundUntil(double,double limit,double &end) const { end=limit; return absoluteBound(); }
-    void condition(double value,std::optional<double> derivative,bool /*frozen*/) {
-        realization.condition(float(value),float(derivative.value_or(0)),derivative.has_value());
-    }
     void transverse(const NoisePiece &p,double t,Vector &mean,double &sd) const {
         const double u=(t-p.start)/p.width();
         if (birthTransverseResidual) {
@@ -299,8 +296,9 @@ struct VaryingRayNoise {
         const auto p=at(begin,1);
         return realization.absoluteBound(p.ell,p.ell,p.sigma,0,0);
     }
-    void condition(double value,std::optional<double> derivative,bool frozen) {
-        realization.condition(at(0,1).forGradient(frozen),value,derivative);
+    LatticeBirthJet condition(double value,std::optional<double> derivative,bool frozen) {
+        const auto s=model.parameters.sample(origin,direction,0.,1).projected(direction);
+        return s.condition(realization,direction,value,derivative,frozen);
     }
     void transverse(const NoisePiece &,double t,Vector &mean,double &sd) const {
         model.parameters.transverse(model.kernel,realization,origin,direction,t,mean,sd);
@@ -332,28 +330,29 @@ template<class Noise> struct Flight {
     // The nonstationary transverse sampler adds both kernel responses in
     // world space, before projection. Remove their axial component from
     // the realized cubic slope and keep the same transverse variance.
-    double parameterSlope(const NoisePiece &piece,double t,double &sd) const {
-        Vector response=Vector::Zero();
-        noise.transverse(piece,t,response,sd);
-        return response.dot(direction);
-    }
     double gradient(const NoisePiece &piece,double t,Vector &mean,double &axial) const {
         double sd;
-        if (freezeKernelGradient) axial-=parameterSlope(piece,t,sd);
-        else noise.transverse(piece,t,mean,sd);
+        if (freezeKernelGradient) {
+            Vector response=Vector::Zero();
+            if constexpr (std::is_same_v<Noise,TwoLevelLatticeRayField>)
+                noise.transverse(piece,t,response,sd,true);
+            else noise.transverse(piece,t,response,sd);
+            axial-=response.dot(direction);
+        } else noise.transverse(piece,t,mean,sd);
         return sd;
     }
-    void condition(double residual, std::optional<double> derivative) {
-        noise.condition(residual,derivative,freezeKernelGradient);
-        const auto first=noise.piece(0);
-        const auto p=noise.segment(first);
-        valueCorrection=residual-p[0];
-        if (derivative) {
-            // The observation may be frozen, but the geometry still uses
-            // the total slope. Correct only the observation's rounding error.
-            double sd;
-            if (freezeKernelGradient) *derivative+=parameterSlope(first,0.,sd);
-            slopeCorrection=(*derivative)*first.width()-p[1];
+    void condition(const NoisePiece &first,double residual,double derivative) {
+        if constexpr (std::is_same_v<Noise,StationaryRayNoise>) {
+            noise.realization.condition(float(residual),float(derivative));
+            const auto left=noise.leftJet(first); // slope already in interval units
+            valueCorrection=residual-left[0];
+            slopeCorrection=derivative*first.width()-left[1];
+        } else {
+            const auto birth=noise.condition(residual,derivative,freezeKernelGradient);
+            valueCorrection=residual-birth.value;
+            // The observation omits the parameter response when frozen.
+            // Restore it before correcting the full geometric slope.
+            slopeCorrection=(derivative+birth.parameterSlope)*first.width()-birth.slope*first.width();
         }
     }
 };
@@ -697,16 +696,17 @@ std::optional<float> LatticeCubicGpisMedium::traceField(const Model &model,PathS
             }
             // Subtract the same SDF gradient used for the observation.
             // For analytic derivatives, use the outgoing side at voxel faces.
+            const auto first=flight.noise.piece(0);
             double meanSlope;
             if (_sdfForwardDifference) {
                 meanSlope=eigen(birthMeanGradient).dot(flight.direction);
             } else {
                 GpisSdfCubicRay birthGeometry(*_sdfGrid,flight.origin,flight.direction);
                 Cubic birthMean;
-                const double width=birthGeometry.polynomial(0,flight.noise.piece(0).end,birthMean);
+                const double width=birthGeometry.polynomial(0,first.end,birthMean);
                 meanSlope=birthMean[1]/width;
             }
-            flight.condition(observedValue-m,observedDerivative-meanSlope);
+            flight.condition(first,observedValue-m,observedDerivative-meanSlope);
         }
         // A turn before the old direction's first probe retains its endpoint
         // observations, and schedules the first sign test on the new flight.
