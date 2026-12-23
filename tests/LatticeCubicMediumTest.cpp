@@ -268,6 +268,33 @@ void testVdbTextures(const fs::path &path) {
     }
     require(delta,"VDB mixture sampled a reflection");
     reflective->teardownAfterRender();
+
+    // The ordinary GP phase must also tell the direct-light estimator when
+    // its mixed BSDF sampled the discrete lobe rather than the continuous one.
+    Scene reference;
+    Json water=config["phase_function"]["bsdf"];
+    water["name"]="water";
+    JsonDocument materials(Path("sparse-texture-test.json"),Json{{"bsdfs",Json::array({water})}}.dump());
+    reference.fromJson(materials,reference);
+    reference.loadResources();
+    for (const auto &bsdf : reference.bsdfs()) bsdf->prepareForRender();
+    JsonDocument descriptor(Path("water-phase.json"),R"({"type":"brdf","bsdf":"water"})");
+    const auto phase=reference.fetchPhase(descriptor);
+    hit.sparseConv1DSamplingScheme=SparseConv1DSamplingScheme::UNI;
+    bool sawMirror=false,sawDiffuse=false;
+    for (int i=0;i<64 && !(sawMirror && sawDiffuse);++i) {
+        PhaseSample scatter;
+        require(phase->sample(rng,down,hit,scatter),"sample mixed water phase");
+        if (scatter.sampledDelta) {
+            close(scatter.pdf,1-a,1e-6,"water reflection uses discrete probability");
+            sawMirror=true;
+        } else {
+            require(scatter.weight!=Vec3f(.7f),"water mirror classified as diffuse");
+            sawDiffuse=true;
+        }
+    }
+    require(sawMirror && sawDiffuse,"both water phase sampling laws were exercised");
+    for (const auto &bsdf : reference.bsdfs()) bsdf->teardownAfterRender();
 }
 
 void testLatticeBsdfs(const fs::path &path) {
@@ -315,6 +342,33 @@ void testLatticeBsdfs(const fs::path &path) {
     const auto multi=loadJson(config.dump(),scene);
     const auto restored=loadJson(serialize(*multi).dump(),scene);
     const Vec3f down(0.f,0.f,-1.f);
+    // Coast uses the same label field in the unpruned sparse reference.
+    // The label selects the phase, but the conditioning history keeps GP 0.
+    {
+        Json sparse={{"type","sparse_conv_noise"},{"sigma_s",1.},{"step_size",.02},
+                     {"correlation_context","renewal+"},{"1D_sampling",true},
+                     {"geometry_pruning",false}};
+        for (const auto *key : {"gaussian_process","phase_function","additional_phase_functions","material_id_grid"})
+            sparse[key]=config.at(key);
+        sparse["gaussian_process"]["id"]=0;
+        JsonDocument doc(Path("sparse-material-test.json"),sparse.dump());
+        const auto medium=scene.fetchMedium(doc);
+        medium->loadResources();
+        medium->prepareForRender();
+        const auto saved=serialize(*medium);
+        require(saved.at("additional_phase_functions").size()==2 &&
+                saved.at("material_id_grid").at("interpolate")=="point","save sparse material selection");
+        for (int id=0;id<2;++id) {
+            auto rng=sampler(7);
+            auto state=freshState();
+            MediumSample hit{};
+            const Ray ray(Vec3f(id ? .15625f : .09375f,0.f,2.f),down,0,3);
+            require(medium->sampleDistance(rng,ray,state,hit) && !hit.exited && hit.phase &&
+                    hit.phase->isSpecular()==(id==1),"sparse hit selects the nearest material label");
+            require(state.lastGPId==0 && hit.gpId==0,"sparse material labels preserve the GP index");
+        }
+        medium->teardownAfterRender();
+    }
     for (const auto &medium : {multi,restored}) for (int id=0;id<2;++id) {
         const Ray ray(Vec3f(id ? .15625f : .09375f,0.f,2.f),down,0,3);
         auto rng=sampler(7),ref=rng;

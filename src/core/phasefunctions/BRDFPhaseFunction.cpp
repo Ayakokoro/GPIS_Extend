@@ -89,10 +89,15 @@ bool BRDFPhaseFunction::sample(PathSampleGenerator &sampler, const Vec3f &wi, co
     IntersectionInfo info;
     setEventIsectInfo(wi, mediumSample, se, info);
     se.sampler = &sampler;
+    se.sampledLobe = BsdfLobes::NullLobe;
 
     if (!_bsdf->sample(se)) return false;
     sample.w = se.frame.toGlobal(se.wo).normalized();
     sample.weight = se.weight;
+    // A mixed material can select a discrete reflection (e.g. foamy
+    // water). A continuous light sample cannot compete with that event.
+    // Pure specular GP phases retain their gradient-based sampling law.
+    sample.sampledDelta = !isSpecular() && se.sampledLobe.hasSpecular();
     if (const auto *event=dynamic_cast<const SpecularGpisEvent *>(mediumSample.eventContext.get()))
         sample.pdf=event->reflectionPdf(wi,sample.w);
     else sample.pdf = se.pdf;

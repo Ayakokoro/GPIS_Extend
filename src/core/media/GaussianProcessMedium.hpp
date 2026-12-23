@@ -7,6 +7,7 @@
 namespace Tungsten {
 
 class GaussianProcess;
+class LatticeMaterialIds;
 
 enum class GPIntersectMethod {
     Mean,
@@ -63,6 +64,7 @@ class GaussianProcessMedium : public Medium
     bool _absorptionOnly;
 
     std::vector<std::shared_ptr<PhaseFunction>> _phaseFunctions;
+    std::shared_ptr<LatticeMaterialIds> _materialIds;
 
 protected:
     GPCorrelationContext _ctxt = GPCorrelationContext::RenewalPlus;

@@ -1,4 +1,5 @@
 #include "GaussianProcessMedium.hpp"
+#include "LatticeMaterialIds.hpp"
 #include "math/FunctionSpaceProfile.hpp"
 
 #include <cfloat>
@@ -118,17 +119,25 @@ namespace Tungsten {
             _gp = scene.fetchGaussianProcess(gp);
 
         // We always have the default one
+        _phaseFunctions.clear();
         _phaseFunctions.push_back(_phaseFunction);
 
         if (auto addPhaseFunctions = value["additional_phase_functions"]) {
+            if (!addPhaseFunctions.isArray())
+                addPhaseFunctions.parseError("additional_phase_functions must be an array");
             for (unsigned i = 0; i < addPhaseFunctions.size(); ++i)
                 _phaseFunctions.emplace_back(scene.fetchPhase(addPhaseFunctions[i]));
+        }
+        _materialIds.reset();
+        if (auto labels = value["material_id_grid"]) {
+            _materialIds = std::make_shared<LatticeMaterialIds>();
+            _materialIds->fromJson(labels, scene);
         }
     }
 
     rapidjson::Value GaussianProcessMedium::toJson(Allocator& allocator) const
     {
-        return JsonObject{ Medium::toJson(allocator), allocator,
+        JsonObject result{ Medium::toJson(allocator), allocator,
             "type", "gaussian_process",
             "sigma_a", _materialSigmaA,
             "sigma_s", _materialSigmaS,
@@ -138,10 +147,20 @@ namespace Tungsten {
             "intersect_method", intersectMethodToString(_intersectMethod),
             "normal_method", normalSamplingMethodToString(_normalSamplingMethod),
         };
+        if (_phaseFunctions.size() > 1) {
+            rapidjson::Value additional(rapidjson::kArrayType);
+            for (std::size_t i = 1; i < _phaseFunctions.size(); ++i)
+                additional.PushBack(_phaseFunctions[i]->toJson(allocator), allocator);
+            result.add("additional_phase_functions", std::move(additional));
+        }
+        if (_materialIds)
+            result.add("material_id_grid", _materialIds->toJson(allocator));
+        return result;
     }
 
     void GaussianProcessMedium::loadResources() {
         _gp->loadResources();
+        if (_materialIds) _materialIds->loadResources();
     }
 
 
@@ -152,6 +171,7 @@ namespace Tungsten {
 
     void GaussianProcessMedium::prepareForRender()
     {
+        if (_materialIds) _materialIds->prepareForRender(_phaseFunctions.size());
         _sigmaA = _materialSigmaA * _density;
         _sigmaS = _materialSigmaS * _density;
         _sigmaT = _sigmaA + _sigmaS;
@@ -373,7 +393,10 @@ namespace Tungsten {
     {
         sample.p = ray.pos() + sample.t * ray.dir();
 
-        sample.phase = _phaseFunctions[state.lastGPId].get();
+        // A material label selects the BSDF at an accepted hit. It must not
+        // change the GP used to condition the next segment.
+        const auto phaseId = _materialIds && !sample.exited ? _materialIds->lookup(sample.p) : state.lastGPId;
+        sample.phase = _phaseFunctions[phaseId].get();
         sample.gpId = state.lastGPId;
         sample.ctxt = state.gpContext.get();
         state.info.t += sample.t;
