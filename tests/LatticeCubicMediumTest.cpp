@@ -123,6 +123,153 @@ IndependentPathSampler sampler(unsigned sample) {
     return rng;
 }
 
+nlohmann::json serialize(const JsonSerializable &object) {
+    rapidjson::Document doc;
+    rapidjson::StringBuffer buffer;
+    rapidjson::Writer<rapidjson::StringBuffer> writer(buffer);
+    object.toJson(doc.GetAllocator()).Accept(writer);
+    return nlohmann::json::parse(buffer.GetString());
+}
+
+void testVdbTextures(const fs::path &path) {
+    using Json=nlohmann::json;
+    using Conversion=TexelConversion;
+    const auto file=path.parent_path()/"lattice-textures.vdb";
+    // On this one cell, trilinear interpolation gives rgb=(u,v,w), ratio=u*v*w.
+    // Give it a different transform from the plates and nonzero sparse backgrounds.
+    auto transform=openvdb::math::Transform::createLinearTransform(.5);
+    transform->postScale(openvdb::Vec3d(1.,.5,1.));
+    transform->postTranslate(openvdb::Vec3d(-.125,-.125,-.25));
+    auto color=openvdb::Vec3SGrid::create(openvdb::Vec3f(-.5f,1.5f,2.f));
+    auto mask=openvdb::FloatGrid::create(-.25f);
+    auto invalid=openvdb::Int32Grid::create(0);
+    color->setName("color"); mask->setName("mask"); invalid->setName("integer");
+    color->setTransform(transform); mask->setTransform(transform->copy());
+    for (int z=0;z<=1;++z) for (int y=0;y<=1;++y) for (int x=0;x<=1;++x) {
+        const openvdb::Coord p(x,y,z);
+        color->tree().setValue(p,openvdb::Vec3f(float(x),float(y),float(z)));
+        mask->tree().setValue(p,float(x*y*z));
+    }
+    openvdb::io::File(file.string()).write(openvdb::GridPtrVec{color,mask,invalid});
+
+    Json rgb={{"type","vdb"},{"file",file.generic_string()},{"grid_name","color"},{"interpolate","linear"}};
+    Json ratio=rgb;
+    ratio["grid_name"]="mask";
+    auto fetch=[](const Scene &scene,const Json &config,Conversion conversion=Conversion::REQUEST_RGB) {
+        JsonDocument doc(Path("texture-test.json"),config.dump());
+        return scene.fetchTexture(doc,conversion);
+    };
+    Scene scene;
+    auto albedo=fetch(scene,rgb),coverage=fetch(scene,ratio);
+    auto gray=fetch(scene,rgb,Conversion::REQUEST_AVERAGE),green=fetch(scene,rgb,Conversion::REQUEST_GREEN);
+    Json point=rgb;
+    point["interpolate"]="point";
+    point["transform"]={{"position",{3,4,5}}};
+    auto nearest=fetch(scene,point);
+    scene.loadResources();
+    IntersectionInfo info{};
+    info.p=Vec3f(0.f,.0625f,0.f);
+    info.uv=Vec2f(.7f,.4f);
+    require((*albedo)[info]==Vec3f(.25f,.75f,.5f) && (*coverage)[info]==Vec3f(.09375f),
+            "VDB interpolation in native world coordinates");
+    require((*gray)[info]==Vec3f(.5f) && (*green)[info]==Vec3f(.75f),
+            "VDB texel conversion uses the requested channels");
+    require(albedo->average()==Vec3f(.5f) && coverage->average()==Vec3f(.125f) &&
+            coverage->minimum()==Vec3f(-.25f) && coverage->maximum()==Vec3f(1.f),
+            "active voxel averages and bounds including the sparse background");
+    std::unique_ptr<Texture> scaled(coverage->clone());
+    scaled->scaleValues(-2.f);
+    require((*scaled)[info]==Vec3f(-.1875f) && (*coverage)[info]==Vec3f(.09375f) &&
+            scaled->maximum()==Vec3f(.5f) && scaled->minimum()==Vec3f(-2.f),
+            "cloned VDB texture scales independently of its source");
+    info.p=Vec3f(-.375f,0.f,0.f);
+    require((*albedo)[info]==Vec3f(-.25f,1.f,1.25f) && (*coverage)[info]==Vec3f(-.125f),
+            "trilinear interpolation includes inactive background values");
+    info.p=Vec3f(-100.f);
+    require((*albedo)[info]==Vec3f(-.5f,1.5f,2.f) && (*coverage)[info]==Vec3f(-.25f),
+            "VDB backgrounds retain their raw signed and HDR values");
+    info.p=Vec3f(3.f,4.0625f,5.0625f);
+    Scene restored;
+    auto restoredPoint=fetch(restored,serialize(*nearest));
+    restored.loadResources();
+    require((*nearest)[info]==Vec3f(0.f,1.f,1.f) && (*restoredPoint)[info]==(*nearest)[info],
+            "VDB point sampling and texture transform survive serialization");
+
+    auto reject=[&](const char *key,const Json &value) {
+        Json bad=rgb;
+        bad[key]=value;
+        try {
+            Scene isolated;
+            auto texture=fetch(isolated,bad);
+            isolated.loadResources();
+        } catch (const std::exception &) { return; }
+        throw std::runtime_error("invalid VDB texture accepted");
+    };
+    reject("grid_name","absent");
+    reject("grid_name","integer");
+    reject("interpolate","invalid");
+    reject("transform",Json{{"scale",{1,0,1}}});
+
+    // Exercise resource loading, mixed BSDF sampling and NEE with real lattice
+    // intersections. The texture coordinates include the stochastic hit depth.
+    Json config=serialize(*load(path,true));
+    config.erase("material");
+    Json blend={{"type","mixed"},{"ratio",ratio},{"bsdf0",{{"type","lambert"},{"albedo",rgb}}},
+                {"bsdf1",{{"type","lambert"},{"albedo",0.25}}}};
+    config["phase_function"]={{"type","brdf"},{"bsdf",blend}};
+    Scene textured;
+    JsonDocument doc(Path("lattice-texture-test.json"),Json{{"media",Json::array({config})}}.dump());
+    textured.fromJson(doc,textured);
+    textured.loadResources();
+    const auto medium=textured.media().at(0);
+    medium->prepareForRender();
+    const Vec3f down(0.f,0.f,-1.f);
+    for (float x : {0.f,.25f}) {
+        auto rng=sampler(7);
+        auto state=freshState();
+        MediumSample hit;
+        const Ray ray(Vec3f(x,.0625f,2.f),down,0,3);
+        require(medium->sampleDistance(rng,ray,state,hit) && !hit.exited && hit.phase,"VDB texture hit");
+        const Vec3f tint(.25f+2*x,.75f,.5f+2*hit.p.z());
+        const float a=tint.x()*tint.y()*tint.z();
+        const Vec3f expected=tint*a+Vec3f(.25f)*(1-a);
+        PhaseSample scatter;
+        require(hit.phase->sample(rng,down,hit,scatter) && scatter.pdf>0 &&
+                (scatter.weight-expected).length()<1e-6f,"VDB color and ratio at the lattice hit");
+        std::shared_ptr<const MediumPathContext> shadow;
+        const auto f=hit.phase->evalConnection(rng,down,scatter.w,hit,shadow);
+        require(shadow && (f-expected*float(scatter.pdf)).length()<1e-6f,"VDB texture on the NEE branch");
+    }
+    medium->teardownAfterRender();
+
+    // A physical water/foam mixture has a discrete reflection on only one
+    // child. Its probability mass must exclude the other child's cosine PDF.
+    config["phase_function"]["bsdf"]["bsdf1"]={{"type","mirror"},{"albedo",.7}};
+    Scene specular;
+    JsonDocument mirrorDoc(Path("texture-delta.json"),Json{{"media",Json::array({config})}}.dump());
+    specular.fromJson(mirrorDoc,specular);
+    specular.loadResources();
+    auto reflective=specular.media().at(0);
+    reflective->prepareForRender();
+    auto rng=sampler(7);
+    auto state=freshState();
+    MediumSample hit;
+    const Ray ray(Vec3f(.25f,.0625f,2.f),down,0,3);
+    require(reflective->sampleDistance(rng,ray,state,hit) && !hit.exited && hit.phase,"VDB reflection hit");
+    const float a=.75f*.75f*(.5f+2*hit.p.z());
+    bool delta=false;
+    for (int i=0;i<32 && !delta;++i) {
+        PhaseSample scatter;
+        require(hit.phase->sample(rng,down,hit,scatter),"VDB reflection sample");
+        if ((delta=scatter.sampledDelta)) {
+            close(scatter.pdf,1-a,1e-6,"VDB mixture keeps the discrete mirror probability");
+            require(scatter.weight==Vec3f(.7f),"VDB mixture preserves discrete reflectance");
+        }
+    }
+    require(delta,"VDB mixture sampled a reflection");
+    reflective->teardownAfterRender();
+}
+
 void testLatticeBsdfs(const fs::path &path) {
     using Json=nlohmann::json;
     using Coord=openvdb::Coord;
@@ -150,13 +297,6 @@ void testLatticeBsdfs(const fs::path &path) {
     invalid("nonfinite",std::numeric_limits<float>::quiet_NaN());
     openvdb::io::File(idsPath.string()).write(grids);
 
-    auto serialize=[](const LatticeCubicGpisMedium &medium) {
-        rapidjson::Document doc;
-        rapidjson::StringBuffer buffer;
-        rapidjson::Writer<rapidjson::StringBuffer> writer(buffer);
-        medium.toJson(doc.GetAllocator()).Accept(writer);
-        return Json::parse(buffer.GetString());
-    };
     const auto legacy=load(path,true);
     Json config=serialize(*legacy);
     config.erase("material");
@@ -1214,6 +1354,7 @@ int main(int argc,char **argv) try {
     testParameterFields();
     writeMeanGrid(path);
     testLatticeBsdfs(path);
+    testVdbTextures(path);
     testGridParameters(path);
     testAcceleratedTraversal(path);
     testFreshEntry(path);

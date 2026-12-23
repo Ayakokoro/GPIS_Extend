@@ -38,6 +38,42 @@ build/Release/tungsten.exe -t 8 -s 20261024 -d outputs/lattice-shaderball data/e
 
 使用 Tungsten 的 `mixed` 组合材质时，建议把各个子材质放在场景顶层 `bsdfs` 中，按名称引用。`mixed` 自身不会递归初始化内联子材质，类似 `rough_plastic` 的子材质需要单独预计算。
 
+## 世界坐标三维 VDB 纹理
+
+Tungsten 的 CPU 材质可以用 `type: "vdb"` 读取命中位置处的三维纹理。普通表面和 Lattice GPIS 都通过 `IntersectionInfo.p` 传入世界坐标，无需 UV。纹理与均值、协方差、材质 ID 网格相互独立。
+
+下面的例子从同一文件读取颜色、粗糙度和混合比例。先在场景顶层定义两个子材质，再定义引用它们的 `mixed` 材质。
+
+```json
+{
+    "bsdfs": [
+        {
+            "name": "water", "type": "rough_plastic", "ior": 1.34, "distribution": "ggx",
+            "albedo": {"type": "vdb", "file": "materials.vdb", "grid_name": "water_rgb"},
+            "roughness": {"type": "vdb", "file": "materials.vdb", "grid_name": "roughness"}
+        },
+        {"name": "foam", "type": "lambert", "albedo": [0.86, 0.94, 0.99]},
+        {
+            "name": "foamy_water", "type": "mixed", "bsdf0": "foam", "bsdf1": "water",
+            "ratio": {"type": "vdb", "file": "materials.vdb", "grid_name": "foam_coverage",
+                      "interpolate": "linear", "scale": 1.0}
+        }
+    ]
+}
+```
+
+Lattice 介质使用 `"phase_function": {"type": "brdf", "bsdf": "foamy_water"}`，普通表面使用 `"bsdf": "foamy_water"`。`ratio` 为 1 时全为泡沫，为 0 时全为海水。覆盖率及背景值应在 [0, 1] 内。连续覆盖率与离散的 `material_id_grid` 可同时使用。
+
+| 设置 | 行为 |
+| --- | --- |
+| `file`、`grid_name` | 必填，分别指向 OpenVDB 文件和网格名。同一文件同一网格的多个纹理引用共享稀疏树。 |
+| 网格类型 | `FloatGrid` 表示标量，赋给 RGB 属性时三个分量相同。`Vec3SGrid` 表示线性 RGB，在 `ratio` 和 `roughness` 等标量属性中取三个分量的算术平均。 |
+| `interpolate` | 默认 `linear` 三线性插值，也可用 `point` 最近邻。读取原始背景和非活动体素值，保留负值及 HDR 数值。 |
+| `transform` | 可选的网格世界空间到场景世界空间的附加仿射变换，默认单位矩阵。先逆变换命中点，再通过 VDB 自带的变换映射到索引空间，支持非等距体素。 |
+| `scale` | 可选的数值乘数，默认 1。空间缩放用 `transform.scale`。 |
+
+仅适用于能提供三维位置的纹理查询。仅有 UV 的环境贴图、光圈采样和凹凸贴图导数不适用。C++ 直接构造场景时，先调用 `Scene::loadResources()` 加载纹理，再准备材质。
+
 ## 非平稳 shaderball
 
 使用同一份 VDB 和 `shaderball-nonstationary.json` 可以渲染随高度变化的振幅和长度尺度。

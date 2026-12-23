@@ -3,6 +3,8 @@
 
 #include "textures/BitmapTexture.hpp"
 #include "textures/IesTexture.hpp"
+#include "textures/VdbTexture.hpp"
+#include <algorithm>
 
 namespace Tungsten {
 
@@ -61,12 +63,33 @@ std::shared_ptr<IesTexture> TextureCache::fetchIesTexture(PathPtr path, int reso
     return *iter;
 }
 
+#if OPENVDB_AVAILABLE
+std::shared_ptr<VdbTexture> TextureCache::fetchVdbTexture(JsonPtr value, TexelConversion conversion, const Scene &scene)
+{
+    auto view = std::make_shared<VdbTexture>();
+    view->_conversion = conversion;
+    view->fromJson(value, scene);
+    for (const auto &other : _vdbTextures) {
+        if (view->_gridName == other->_gridName && view->_path->absolute() == other->_path->absolute()) {
+            view->_data = other->_data;
+            break;
+        }
+    }
+    _vdbTextures.push_back(view);
+    return view;
+}
+#endif
+
 void TextureCache::loadResources()
 {
     for (auto &i : _textures)
         i->loadResources();
     for (auto &i : _iesTextures)
         i->loadResources();
+#if OPENVDB_AVAILABLE
+    for (auto &i : _vdbTextures)
+        i->loadResources();
+#endif
 }
 
 template<typename T, typename Comparator>
@@ -84,6 +107,8 @@ void TextureCache::prune()
 {
     pruneSet(_textures);
     pruneSet(_iesTextures);
+    _vdbTextures.erase(std::remove_if(_vdbTextures.begin(), _vdbTextures.end(),
+        [](const std::shared_ptr<VdbTexture> &t) { return t.use_count() == 1; }), _vdbTextures.end());
 }
 
 }

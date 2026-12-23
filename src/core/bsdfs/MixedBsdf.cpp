@@ -73,23 +73,22 @@ bool MixedBsdf::sample(SurfaceScatterEvent &event) const
     if (!adjustedRatio(event.requestedLobe, event.info, ratio))
         return false;
 
-    if (event.sampler->nextBoolean(ratio)) {
-        if (!_bsdf0->sample(event))
-            return false;
+    const bool first = event.sampler->nextBoolean(ratio);
+    const Bsdf &selected = first ? *_bsdf0 : *_bsdf1;
+    const Bsdf &other = first ? *_bsdf1 : *_bsdf0;
+    const float probability = first ? ratio : 1.0f - ratio;
+    event.sampledLobe = BsdfLobes::NullLobe;
+    if (!selected.sample(event))
+        return false;
 
-        float pdf0 = event.pdf*ratio;
-        float pdf1 = _bsdf1->pdf(event)*(1.0f - ratio);
-        Vec3f f = event.weight*event.pdf*ratio + _bsdf1->eval(event)*(1.0f - ratio);
-        event.pdf = pdf0 + pdf1;
-        event.weight = f/event.pdf;
-    } else {
-        if (!_bsdf1->sample(event))
-            return false;
-
-        float pdf0 = _bsdf0->pdf(event)*ratio;
-        float pdf1 = event.pdf*(1.0f - ratio);
-        Vec3f f = _bsdf0->eval(event)*ratio + event.weight*event.pdf*(1.0f - ratio);
-        event.pdf = pdf0 + pdf1;
+    // A continuous lobe has no probability mass at a sampled delta. In
+    // particular, diffuse foam cannot contribute to a water glint's PDF.
+    const bool isolatedDelta = event.sampledLobe.hasSpecular() && !other.lobes().test(event.sampledLobe);
+    event.pdf *= probability;
+    if (!isolatedDelta && probability < 1.0f) {
+        const float otherProbability = first ? 1.0f - ratio : ratio;
+        const Vec3f f = event.weight*event.pdf + other.eval(event)*otherProbability;
+        event.pdf += other.pdf(event)*otherProbability;
         event.weight = f/event.pdf;
     }
 

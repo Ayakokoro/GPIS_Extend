@@ -16,6 +16,7 @@
 #include "textures/TextureFactory.hpp"
 #include "textures/BitmapTexture.hpp"
 #include "textures/IesTexture.hpp"
+#include "textures/VdbTexture.hpp"
 
 #include "cameras/CameraFactory.hpp"
 #include "cameras/PinholeCamera.hpp"
@@ -157,10 +158,7 @@ std::shared_ptr<Bsdf> Scene::fetchBsdf(JsonPtr value) const
 
 std::shared_ptr<Texture> Scene::fetchTexture(JsonPtr value, TexelConversion conversion) const
 {
-    // Note: TexelConversions are only honored by BitmapTexture.
-    // This is inconsistent, but conversions do not really make sense for other textures,
-    // unless the user expects e.g. a ConstantTexture with Vec3 argument to select the green
-    // channel when used in a TransparencyBsdf.
+    // File-backed bitmap and VDB textures honor the requested channel conversion.
     if (value.isString()) {
         return _textureCache->fetchTexture(fetchResource(value), conversion);
     } else if (value.isNumber()) {
@@ -171,6 +169,13 @@ std::shared_ptr<Texture> Scene::fetchTexture(JsonPtr value, TexelConversion conv
         std::string type = value.castField<std::string>("type");
         if (type == "bitmap")
             return _textureCache->fetchTexture(value, conversion, this);
+        else if (type == "vdb") {
+#if OPENVDB_AVAILABLE
+            return _textureCache->fetchVdbTexture(value, conversion, *this);
+#else
+            value.parseError("VDB textures require a build with OpenVDB");
+#endif
+        }
         else if (type == "ies")
             return _textureCache->fetchIesTexture(value, this);
         else

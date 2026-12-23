@@ -9,11 +9,13 @@
 #include <memory>
 #include <string>
 #include <set>
+#include <vector>
 
 namespace Tungsten {
 
 class BitmapTexture;
 class IesTexture;
+class VdbTexture;
 class JsonPtr;
 class Scene;
 
@@ -24,6 +26,7 @@ class TextureCache
 
     std::set<BitmapKeyType, std::function<bool(const BitmapKeyType &, const BitmapKeyType &)>> _textures;
     std::set<IesKeyType, std::function<bool(const IesKeyType &, const IesKeyType &)>> _iesTextures;
+    std::vector<std::shared_ptr<VdbTexture>> _vdbTextures;
 
 public:
     TextureCache();
@@ -34,6 +37,9 @@ public:
 
     std::shared_ptr<IesTexture> fetchIesTexture(JsonPtr value, const Scene *scene);
     std::shared_ptr<IesTexture> fetchIesTexture(PathPtr path, int resolution);
+#if OPENVDB_AVAILABLE
+    std::shared_ptr<VdbTexture> fetchVdbTexture(JsonPtr value, TexelConversion conversion, const Scene &scene);
+#endif
 
     void loadResources();
     void prune();
