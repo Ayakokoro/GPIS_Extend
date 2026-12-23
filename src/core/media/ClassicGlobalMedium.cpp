@@ -130,6 +130,14 @@ void ClassicGlobalMedium::fromJson(JsonPtr value, const Scene &scene)
             value.parseError("sdf_gradient_mode must be analytic or forward_difference");
     }
     _sdfForwardDifference=gradientMode=="forward_difference";
+    std::string kernelGradientMode="full";
+    if (value.getField("kernel_gradient_mode",kernelGradientMode)) {
+        if (mediumType!="classic_global" && mediumType!="lattice_cubic_gpis")
+            value.parseError("kernel_gradient_mode is supported by classic_global and lattice_cubic_gpis");
+        if (kernelGradientMode!="full" && kernelGradientMode!="frozen")
+            value.parseError("kernel_gradient_mode must be full or frozen");
+    }
+    _freezeKernelGradient=kernelGradientMode=="frozen";
     // These settings would silently change the intended classic_global law.
     if (mediumType!="lattice_cubic_gpis" && value["phase_function"])
         value.parseError("classic_global does not use 'phase_function', use material and gaussian_process");
@@ -210,6 +218,7 @@ rapidjson::Value ClassicGlobalMedium::toJson(Allocator &allocator) const
         "tracking_step", _trackingStep, "max_bounces", _maxBounce};
     _classicTracking->save(result);
     if (_sdfForwardDifference) result.add("sdf_gradient_mode",std::string("forward_difference"));
+    if (_freezeKernelGradient) result.add("kernel_gradient_mode",std::string("frozen"));
     if (_configuredLipschitz >= 0.0) result.add("sdf_lipschitz", _configuredLipschitz);
     if (_configuredGradientBound >= 0.0) result.add("gradient_bound", _configuredGradientBound);
     return result;
@@ -234,7 +243,7 @@ void ClassicGlobalMedium::prepareForRender()
     if (tabulated) {
         _sigma=0.0; // The grid tracker computes cell-local rates, including vacuum cells.
     } else if (auto procedural = dynamic_cast<ProceduralNonstationaryCovariance *>(_covariance.get())) {
-        _nonstationary = std::make_unique<ClassicGlobal::NonstationaryKernel>(*procedural);
+        _nonstationary = std::make_unique<ClassicGlobal::NonstationaryKernel>(*procedural,_freezeKernelGradient);
         _sigma = _nonstationary->minimumSigma();
     } else {
         if (!_covariance->isStationaryKernel())
@@ -257,7 +266,7 @@ void ClassicGlobalMedium::prepareForRender()
         throw std::runtime_error("classic_global: grid_nonstationary and tracking_octree require a trilinear OpenVDB SDF");
 #if OPENVDB_AVAILABLE
     if (tabulated) {
-        tracking.grid=std::make_unique<ClassicGlobal::GridKernel>(*tabulated,*_sdfGrid,tracking.sigmaFloor);
+        tracking.grid=std::make_unique<ClassicGlobal::GridKernel>(*tabulated,*_sdfGrid,tracking.sigmaFloor,_freezeKernelGradient);
         _sigma=tracking.grid->minimumSigma();
     }
     if (tracking.octree) {

@@ -145,9 +145,9 @@ public:
         end=limit;
         return absoluteBound();
     }
-    void condition(double value,std::optional<double> derivative) {
+    void condition(double value,std::optional<double> derivative,bool frozen=false) {
         _nextTime=std::numeric_limits<double>::quiet_NaN();
-        realization.condition(at(0.,1),value,derivative);
+        realization.condition(at(0.,1).forGradient(frozen),value,derivative);
     }
     void transverse(const LatticeNoisePiece &piece,double t,V &mean,double &sd) const {
         const auto s=sample(t,t==piece.end ? -1 : 1);

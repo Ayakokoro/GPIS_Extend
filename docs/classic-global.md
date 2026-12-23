@@ -34,7 +34,19 @@ ctest --test-dir build -C Release -R "^classic_global" --output-on-failure
 
 Classic Global 在消光、法线采样和相位 PDF 中使用选定的 SDF 梯度。前向差分可能跨过体素面，网格追踪会使用全局梯度上界，候选点数可能增加。Lattice 的具体行为见[梯度选项](lattice-acceleration.md#sdf-梯度)。
 
-此选项仅改变均值场 μ 的求导，保留振幅 σ 和相关长度 ℓ 的空间导数。
+此选项仅改变均值场 μ 的求导。核参数的空间导数由独立选项控制。
+
+## 核参数梯度
+
+`classic_global` 和 `lattice_cubic_gpis` 在介质对象上共用 `kernel_gradient_mode`。默认值 `full` 保留振幅 σ 和相关长度 ℓ 的空间导数。以下设置仅去掉 ∇σ 和 ∇ℓ 两项，仍在各点读取当地的 σ 和 ℓ。
+
+```json
+{
+  "kernel_gradient_mode": "frozen"
+}
+```
+
+Classic Global 对程序化核和网格核都使用同一规则。冻结后，归一化梯度均值为 `∇μ / σ`，协方差保留原有单尺度对角项，各向同性时为 `I / ℓ²`。消光、法线采样和相位 PDF 共用这些统计量。振幅界、消光上界和双侧裁剪规则保持原样。可同时设置 `"sdf_gradient_mode": "forward_difference"`。
 
 ## Coffee Mug 的 grid_nonstationary 与 3σ 八叉树
 
@@ -60,7 +72,7 @@ Classic Global 在消光、法线采样和相位 PDF 中使用选定的 SDF 梯�
 分别对两组格点值插值，在跨越阈值的格内连续过渡。这与每个查询点先插值 a 再分类有差别。
 示例沿用对照试验的统一浅青镜面材质，分区只影响几何核。
 σ 与 μ 保持相同场值单位，ℓ 使用世界空间长度。两者的梯度均由同一插值场解析求出。
-对于单位方向 w，使用标准正态密度 φ 与累积概率 Φ，可写成
+默认 `full` 模式下，对于单位方向 w，使用标准正态密度 φ 与累积概率 Φ，可写成
 
 ```text
 u = μ / σ
@@ -171,7 +183,7 @@ covariance 块与 `statue-sparse-conv-ensemble.json` 的第一组 GP 完全相�
 classic_global 直接使用解析 covariance 的局部统计，不构建多分辨率噪声网格。
 
 令 `s_k(x)` 为三个长度尺度乘子，`m(x)` 为均值 SDF，`ell0=cov.lengthScale`。
-对 `proc_nonstationary` 的两点核完整求导并条件于 `F(x)=0`，得到：
+默认 `full` 模式对 `proc_nonstationary` 的两点核完整求导并条件于 `F(x)=0`，得到下列统计量。
 
 ```text
 sigma = sigma0 * a

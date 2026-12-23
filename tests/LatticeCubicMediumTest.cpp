@@ -541,6 +541,22 @@ void testGridParameters(const fs::path &path) {
     g.translation=V(1,1,0);
     const GridLatticeModel model(*cov,g,.5f,3.f);
     require(model.minEll<model.maxEll,"grid test did not span threshold");
+    bool testedWidthChange=false;
+    for (int z=0;z<32;++z) {
+        GridLatticeRayField field(model,V(0,0,(z+.5)/16.),V::UnitZ(),743);
+        const auto p=field.at(0.,1);
+        if (p.ellSlope==0.) continue;
+        field.condition(.01,-.15,true);
+        const auto first=field.piece(0.);
+        const auto c=field.segment(first);
+        V response=V::Zero();
+        double sd;
+        field.transverse(first,0.,response,sd);
+        close(c[0],.01,1e-9,"frozen grid birth value");
+        close(c[1]/first.width()-response.z(),-.15,1e-8,"frozen grid birth derivative");
+        testedWidthChange=true;
+    }
+    require(testedWidthChange,"frozen grid test must cross a length scale transition");
     // A leaf uses all its interpolation nodes, with no neighbouring halo.
     // The last leaf can run past the clamp in any of the three axes.
     for (int width : {1,2,4,8}) for (int z=0;z<=32;z+=width) {
@@ -1346,6 +1362,55 @@ void testForwardGradient(const LatticeCubicGpisMedium &twoLevel) {
             "forward SDF gradient applies to both axial and transverse components");
 }
 
+void testFrozenGradient(const LatticeCubicGpisMedium &twoLevel) {
+    using V=Eigen::Vector3d;
+    auto config=serialize(twoLevel);
+    require(!config.contains("kernel_gradient_mode"),"full kernel gradient is implicit");
+    // At this crossing sigma changes across the ray and ell along it.
+    config["gaussian_process"]["mean"]["offset"]=-.6;
+    config["kernel_gradient_mode"]="full";
+    const auto full=loadJson(config.dump());
+    config["kernel_gradient_mode"]="frozen";
+    const auto saved=serialize(*loadJson(config.dump()));
+    require(saved.at("kernel_gradient_mode")=="frozen" && !saved.contains("sdf_gradient_mode"),
+            "frozen kernel gradient serializes independently");
+    const auto frozen=loadJson(saved.dump());
+    Scene scene;
+    JsonDocument doc(Path("lattice-frozen.json"),config["gaussian_process"]["covariance"].dump());
+    const auto cov=std::dynamic_pointer_cast<ProceduralNonstationaryCovariance>(scene.fetchCovarianceFunction(doc));
+    const TwoLevelLatticeModel model(*cov,.5);
+    const V origin(0,0,2), direction(0,0,-1);
+    const Ray ray(Vec3f(0.f,0.f,2.f),Vec3f(0.f,0.f,-1.f),0,3);
+    for (unsigned i=0;i<8;++i) {
+        auto a=sampler(i),b=sampler(i),ref=sampler(i);
+        auto stateA=freshState(),stateB=freshState();
+        MediumSample hitA,hitB;
+        require(full->sampleDistance(a,ray,stateA,hitA) && !hitA.exited &&
+                frozen->sampleDistance(b,ray,stateB,hitB) && !hitB.exited,"frozen gradient collision");
+        const auto ea=std::dynamic_pointer_cast<const FpGradientEventContext>(hitA.eventContext);
+        const auto eb=std::dynamic_pointer_cast<const FpGradientEventContext>(hitB.eventContext);
+        require(ea && eb && ea->position==eb->position,"freezing gradients preserves first intersection");
+        TwoLevelLatticeRayField field(model,origin,direction,ref.uniformGenerator().nextI());
+        const double t=origin.z()-ea->position.z();
+        V response=V::Zero();
+        double sd;
+        field.transverse(field.piece(t),t,response,sd);
+        require(std::abs(response.x())>1e-9 && std::abs(response.z())>1e-9,"test both parameter gradients");
+        ConditionalGpis::Random ra(a),rb(b);
+        const V change=ea->gradient->sample(ra)-eb->gradient->sample(rb);
+        require((change-response).norm()<1e-9,"remove only the two parameter gradients");
+    }
+    TwoLevelLatticeRayField field(model,V(0,0,.6),direction,711);
+    field.condition(.01,-.15,true);
+    const auto first=field.piece(0.);
+    const auto c=field.segment(first);
+    V response=V::Zero();
+    double sd;
+    field.transverse(first,0.,response,sd);
+    close(c[0],.01,1e-6,"frozen conditioning preserves the value");
+    close(c[1]/first.width()-response.dot(direction),-.15,1e-5,"condition on the frozen derivative");
+}
+
 void testVarying(const LatticeCubicGpisMedium &plain,const LatticeCubicGpisMedium &pruned) {
     const Ray whole(Vec3f(0.f,0.f,2.f),Vec3f(0.f,0.f,-1.f),0,3);
     for (unsigned i=0;i<64;++i) {
@@ -1415,8 +1480,13 @@ int main(int argc,char **argv) try {
     const auto twoLevelPlain=loadTwoLevel(false),twoLevelPruned=loadTwoLevel(true);
     testVarying(*twoLevelPlain,*twoLevelPruned);
     testForwardGradient(*twoLevelPlain);
+    testFrozenGradient(*twoLevelPlain);
     const std::string forwardMode=R"("sdf_gradient_mode":"forward_difference",)";
     testVarying(*loadTwoLevel(false,forwardMode),*loadTwoLevel(true,forwardMode));
+    const std::string frozenMode=R"("kernel_gradient_mode":"frozen",)";
+    testVarying(*loadTwoLevel(false,forwardMode+frozenMode),*loadTwoLevel(true,forwardMode+frozenMode));
+    testVarying(*load(path,false,true,"","",std::nullopt,Mirror,false,frozenMode),
+                *load(path,true,true,"","",std::nullopt,Mirror,false,frozenMode));
     require(!varyingPlain->toJson(doc.GetAllocator()).HasMember("lattice_multiresolution"),
             "existing single-resolution scenes retain their serialization");
     require(twoLevelPruned->toJson(doc.GetAllocator())["lattice_multiresolution"].GetBool(),

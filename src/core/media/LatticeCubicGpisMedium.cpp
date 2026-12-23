@@ -211,7 +211,7 @@ struct StationaryRayNoise {
     Cubic segment(const NoisePiece &p) const { return realization.segment(p.cell); }
     double absoluteBound() const { return realization.absoluteBound(); }
     double boundUntil(double,double limit,double &end) const { end=limit; return absoluteBound(); }
-    void condition(double value,std::optional<double> derivative) {
+    void condition(double value,std::optional<double> derivative,bool /*frozen*/) {
         realization.condition(float(value),float(derivative.value_or(0)),derivative.has_value());
     }
     void transverse(const NoisePiece &p,double t,Vector &mean,double &sd) const {
@@ -299,8 +299,8 @@ struct VaryingRayNoise {
         const auto p=at(begin,1);
         return realization.absoluteBound(p.ell,p.ell,p.sigma,0,0);
     }
-    void condition(double value,std::optional<double> derivative) {
-        realization.condition(at(0,1),value,derivative);
+    void condition(double value,std::optional<double> derivative,bool frozen) {
+        realization.condition(at(0,1).forGradient(frozen),value,derivative);
     }
     void transverse(const NoisePiece &,double t,Vector &mean,double &sd) const {
         model.parameters.transverse(model.kernel,realization,origin,direction,t,mean,sd);
@@ -310,6 +310,7 @@ struct VaryingRayNoise {
 template<class Noise> struct Flight {
     Vector origin, direction;
     Noise noise;
+    bool freezeKernelGradient;
     // Absolute arclength from birth. A short transparent prefix can end before
     // the first probe, in which case its continuation inherits the same probe.
     std::optional<double> entryProbe;
@@ -328,12 +329,32 @@ template<class Noise> struct Flight {
         }
         return c;
     }
+    // The nonstationary transverse sampler adds both kernel responses in
+    // world space, before projection. Remove their axial component from
+    // the realized cubic slope and keep the same transverse variance.
+    double parameterSlope(const NoisePiece &piece,double t,double &sd) const {
+        Vector response=Vector::Zero();
+        noise.transverse(piece,t,response,sd);
+        return response.dot(direction);
+    }
+    double gradient(const NoisePiece &piece,double t,Vector &mean,double &axial) const {
+        double sd;
+        if (freezeKernelGradient) axial-=parameterSlope(piece,t,sd);
+        else noise.transverse(piece,t,mean,sd);
+        return sd;
+    }
     void condition(double residual, std::optional<double> derivative) {
-        noise.condition(residual,derivative);
+        noise.condition(residual,derivative,freezeKernelGradient);
         const auto first=noise.piece(0);
         const auto p=noise.segment(first);
         valueCorrection=residual-p[0];
-        if (derivative) slopeCorrection=(*derivative)*first.width()-p[1];
+        if (derivative) {
+            // The observation may be frozen, but the geometry still uses
+            // the total slope. Correct only the observation's rounding error.
+            double sd;
+            if (freezeKernelGradient) *derivative+=parameterSlope(first,0.,sd);
+            slopeCorrection=(*derivative)*first.width()-p[1];
+        }
     }
 };
 
@@ -630,7 +651,8 @@ std::optional<float> LatticeCubicGpisMedium::traceField(const Model &model,PathS
     const bool retainedDirection=hit && (hit->direction-direction).squaredNorm()<1e-12;
     const Vector axis=retainedDirection ? hit->direction : direction;
     Flight<Noise> flight=straight ? end->flight : Flight<Noise>{origin,axis,
-        Noise(model,origin,axis,sampler.uniformGenerator().nextI())};
+        Noise(model,origin,axis,sampler.uniformGenerator().nextI()),
+        _freezeKernelGradient && !std::is_same_v<Noise,StationaryRayNoise>};
     if (!straight) {
         flight.unconditioned=!end && !hit;
         bool inwardBirth=false;
@@ -650,10 +672,9 @@ std::optional<float> LatticeCubicGpisMedium::traceField(const Model &model,PathS
                 const double u=(end->age-piece.start)/piece.width();
                 const Cubic p=prev.segment(piece);
                 observedValue=m+CubicDowncrossing::value(p,u);
-                const double axial=eigen(birthMeanGradient).dot(prev.direction)+CubicDowncrossing::slope(p,u)/piece.width();
+                double axial=eigen(birthMeanGradient).dot(prev.direction)+CubicDowncrossing::slope(p,u)/piece.width();
                 Vector mean=eigen(birthMeanGradient), axis1, axis2;
-                double sd;
-                prev.noise.transverse(piece,end->age,mean,sd);
+                const double sd=prev.gradient(piece,end->age,mean,axial);
                 cg::orthonormalComplement(prev.direction,axis1,axis2);
                 UniformSampler gen(end->transverseSeed);
                 const double r=sd*std::sqrt(-2*std::log((double(gen.nextI())+1)/4294967296.0));
@@ -1027,9 +1048,10 @@ std::optional<float> LatticeCubicGpisMedium::traceField(const Model &model,PathS
                 const double orientedSlope=CubicDowncrossing::slope(c,u)/(next-begin);
                 axial=flight.seekUpcrossing ? -orientedSlope : orientedSlope;
             }
-            // A forward stencil across a crease can face outwards even
-            // at a downcrossing. Do not clamp it to an inward grazing event.
-            if (axial>0 && (flight.unconditioned || (_sdfForwardDifference && !negativeEntry))) {
+            const double sd=flight.gradient(piece,t,mean,axial);
+            // Forward differences and frozen parameter gradients can face
+            // outwards at a downcrossing. Do not clamp to an inward grazing event.
+            if (axial>0 && (flight.unconditioned || ((_sdfForwardDifference || flight.freezeKernelGradient) && !negativeEntry))) {
                 if (state->distanceDiagnostic)
                     state->distanceDiagnostic->failure="outward_crossing_rejected";
                 // The shadow query already returned the hit. No scattering event
@@ -1039,8 +1061,6 @@ std::optional<float> LatticeCubicGpisMedium::traceField(const Model &model,PathS
             const bool backface=negativeEntry && axial>0;
             const bool observedNormal=!_bsdfPhases.empty() || hasDiffuseMicroMaterial();
             if (backface && observedNormal) return hitT;
-            double sd;
-            flight.noise.transverse(piece,t,mean,sd);
             // bounded applies its front-face check immediately to an observed
             // deterministic normal. A nondegenerate specular event defers the
             // normal to the NEE phase, whose material can reflect either side.

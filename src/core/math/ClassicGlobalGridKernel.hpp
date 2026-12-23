@@ -15,6 +15,7 @@ class GridKernel {
     using Sample=GpisGridParameters::Sample;
     GpisGridParameters _grid;
     double _floor;
+    bool _freezeKernelGradient;
 
     Sample parameters(const Vec3d &p,const Cell *owner=nullptr) const {
         const auto &m=_grid.mean;
@@ -39,7 +40,7 @@ class GridKernel {
         return sample;
     }
 
-    static PointStatistics conditional(const Sample &a,double mean,const V &gradient) {
+    PointStatistics conditional(const Sample &a,double mean,const V &gradient) const {
         if (a.sigma==0.) {
             if (mean>0.) return {0.,std::numeric_limits<double>::infinity(),V::Zero(),Eigen::Matrix3d::Identity()};
             throw std::runtime_error("classic_global: zero sigma at nonpositive mean, set grid_sigma_floor");
@@ -47,19 +48,25 @@ class GridKernel {
         PointStatistics s;
         s.sigma=a.sigma;
         s.normalizedMean=mean/a.sigma;
-        s.gradientMean=(gradient-s.normalizedMean*a.sigmaGradient)/a.sigma;
-        // Isotropic length repeated on three axes in the process convolution
-        // kernel. Each axis contributes 1/2 grad(log ell) grad(log ell)^T.
-        s.gradientCovariance=(Eigen::Matrix3d::Identity()+1.5*a.ellGradient*a.ellGradient.transpose())/
-                             (a.ell*a.ell);
+        if (_freezeKernelGradient) {
+            s.gradientMean=gradient/a.sigma;
+            s.gradientCovariance=Eigen::Matrix3d::Identity()/(a.ell*a.ell);
+        } else {
+            s.gradientMean=(gradient-s.normalizedMean*a.sigmaGradient)/a.sigma;
+            // Isotropic length repeated on three axes in the process convolution
+            // kernel. Each axis contributes 1/2 grad(log ell) grad(log ell)^T.
+            s.gradientCovariance=(Eigen::Matrix3d::Identity()+1.5*a.ellGradient*a.ellGradient.transpose())/
+                                 (a.ell*a.ell);
+        }
         if (!std::isfinite(s.normalizedMean) || !s.gradientMean.allFinite() || !s.gradientCovariance.allFinite())
             throw std::runtime_error("classic_global: nonfinite grid statistics");
         return s;
     }
 
 public:
-    GridKernel(const GridNonstationaryCovariance &cov,const GpisSdfGrid &grid,double floor=0.)
-        : _grid(cov,grid),_floor(floor) {
+    GridKernel(const GridNonstationaryCovariance &cov,const GpisSdfGrid &grid,double floor=0.,
+               bool freezeKernelGradient=false)
+        : _grid(cov,grid),_floor(floor),_freezeKernelGradient(freezeKernelGradient) {
         if (!(_floor>=0.) || !std::isfinite(_floor))
             throw std::invalid_argument("classic_global: grid_sigma_floor must be finite and nonnegative");
     }

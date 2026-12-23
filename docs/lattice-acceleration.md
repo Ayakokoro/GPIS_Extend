@@ -25,6 +25,7 @@
 | 字段 | 默认 | 用途 |
 |---|---:|---|
 | `sdf_gradient_mode` | analytic | 设为 `forward_difference` 可按 Xu 的世界空间步长 0.001 对 SDF 做前向差分 |
+| `kernel_gradient_mode` | full | 设为 `frozen` 时仅去掉振幅和相关长度的空间导数 |
 | `geometry_pruning` | true | 关闭会禁用空间裁剪和自适应预测，保留计算缓存 |
 | `geometry_pruning_mode` | conservative | 保守模式使用有限系数界。three_sigma 允许概率性跳过 |
 | `lattice_band_sigma` | 3 | three_sigma 使用的均值带宽倍数。调大可检验尾部裁剪的影响 |
@@ -54,7 +55,13 @@ python tools/benchmark_lattice_acceleration.py --cases dragon --modes octree --w
 
 在单层或双层介质对象上添加 `"sdf_gradient_mode": "forward_difference"` 即可启用。与 [Classic Global](classic-global.md#sdf-梯度) 共用设置。三线性插值、分段三次求根、几何裁剪和噪声核保持原样。
 
-对 SDF 的三个世界坐标分量做前向差分。交点法线的轴向分量由差分梯度在射线上的投影加上噪声多项式的斜率得到，横向分量也使用差分梯度。转向和 Renewal+ 条件化沿用相同的梯度约定。跨过折点时，差分法线可能与精确过零方向不一致，朝外的一般下穿命中会被拒绝。该选项保留 σ 和 ℓ 的空间导数。
+对 SDF 的三个世界坐标分量做前向差分。交点法线的轴向分量由差分梯度在射线上的投影加上噪声多项式的斜率得到，横向分量也使用差分梯度。转向和 Renewal+ 条件化沿用相同的梯度约定。跨过折点时，差分法线可能与精确过零方向不一致，朝外的一般下穿命中会被拒绝。
+
+## 核参数梯度
+
+在介质对象上单独设置 `"kernel_gradient_mode": "frozen"`，或与 `sdf_gradient_mode` 组合使用。默认 `full` 保留 ∇σ 和 ∇ℓ 两项。单层、双层和网格核在 `frozen` 下仍按位置取 σ 和 ℓ，保留原有的噪声场值、插值曲线、随机梯度方差和裁剪界。
+
+设噪声场为 N，参数梯度贡献为 `R = (∂N/∂σ) ∇σ + (∂N/∂ℓ) ∇ℓ`。计算命中法线和转向观测时，横向均值不再加入 R，沿射线的导数从原有曲线斜率中扣除 R 在射线方向的投影。Renewal+ 在新射线起点按同一规则约束导数。求交仍使用完整的几何斜率。平稳核的结果不受此开关影响。
 
 ## 空间遍历与自适应
 

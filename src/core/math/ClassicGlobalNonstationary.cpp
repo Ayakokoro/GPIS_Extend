@@ -16,8 +16,9 @@ void validate(const ParameterBounds &b, const char *name)
             " needs finite, strictly positive values and a finite gradient bound");
 }
 }
-NonstationaryKernel::NonstationaryKernel(const ProceduralNonstationaryCovariance &kernel)
-    : _kernel(kernel), _amplitudeBounds{1.0,1.0,0.0}
+NonstationaryKernel::NonstationaryKernel(const ProceduralNonstationaryCovariance &kernel,
+                                         bool freezeKernelGradient)
+    : _kernel(kernel), _amplitudeBounds{1.0,1.0,0.0}, _freezeKernelGradient(freezeKernelGradient)
 {
     const auto *base = dynamic_cast<const SquaredExponentialCovariance *>(kernel.stationaryCovariance().get());
     if (!base || !base->isIsotropic() || !(base->lengthScale() > 0.0) || !std::isfinite(base->lengthScale()))
@@ -64,15 +65,20 @@ PointStatistics NonstationaryKernel::statistics(const Vec3d &p, double mean,
     PointStatistics result;
     result.sigma = _baseSigma*a.value;
     result.normalizedMean = mean/result.sigma;
-    result.gradientMean = (gradient-mean*eigen(a.gradient)/a.value)/result.sigma;
+    if (_freezeKernelGradient)
+        result.gradientMean = gradient/result.sigma;
+    else
+        result.gradientMean = (gradient-mean*eigen(a.gradient)/a.value)/result.sigma;
     result.gradientCovariance.setZero();
     for (int k = 0; k < 3; ++k) {
         const auto &s = scales[k];
         if (!(s.value > 0.0) || !std::isfinite(s.value) || !eigen(s.gradient).allFinite())
             throw std::runtime_error("classic_global: invalid ls value/gradient");
-        const Eigen::Vector3d q = eigen(s.gradient)/s.value;
         result.gradientCovariance(k,k) += _baseGamma/(s.value*s.value);
-        result.gradientCovariance += 0.5*q*q.transpose();
+        if (!_freezeKernelGradient) {
+            const Eigen::Vector3d q = eigen(s.gradient)/s.value;
+            result.gradientCovariance += 0.5*q*q.transpose();
+        }
     }
     if (!std::isfinite(result.normalizedMean) || !result.gradientMean.allFinite() ||
         !result.gradientCovariance.allFinite() || !(result.sigma > 0.0) || !std::isfinite(result.sigma))

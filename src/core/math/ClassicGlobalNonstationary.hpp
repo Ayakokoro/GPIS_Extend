@@ -20,8 +20,10 @@ class NonstationaryKernel {
     ParameterBounds _amplitudeBounds;
     VectorParameterBounds _scaleBounds;
     double _baseSigma, _baseGamma, _maximumGradientVariance;
+    bool _freezeKernelGradient;
 public:
-    explicit NonstationaryKernel(const ProceduralNonstationaryCovariance &kernel);
+    explicit NonstationaryKernel(const ProceduralNonstationaryCovariance &kernel,
+                                 bool freezeKernelGradient = false);
     double minimumSigma() const { return _baseSigma*_amplitudeBounds.minimum; }
     double maximumSigma() const { return _baseSigma*_amplitudeBounds.maximum; }
     double maximumSigmaInBox(const Vec3d &lo,const Vec3d &hi) const;

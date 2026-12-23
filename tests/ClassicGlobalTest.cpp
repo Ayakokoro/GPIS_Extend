@@ -71,6 +71,39 @@ void coefficients()
     copy->loadResources(); copy->prepareForRender();
     close(copy->extinction(Vec3d(0.0), Vec3d(0.0,0.0,-1.0)), m->extinction(Vec3d(0.0), Vec3d(0.0,0.0,-1.0)), 0.0, "round trip");
 }
+void kernelGradientMode()
+{
+    auto make=[](const std::string &options) {
+        return loadMedium(R"({"type":"classic_global","gaussian_process":{"type":"standard",
+            "mean":{"type":"linear","direction":[0,0,1],"scale":2},
+            "covariance":{"type":"proc_nonstationary","multiResolutionGrid":true,
+                "cov":{"type":"squared_exponential","sigma":1,"lengthScale":0.5},
+                "var":{"type":"noise","noise":"left_right","min":0.5,"max":1,"start":0,"end":1},
+                "ls":{"type":"noise","noise":"bottom_top","min":0.5,"max":2,"start":0,"end":1}}})"+options+"}");
+    };
+    const auto full=make(R"(,"kernel_gradient_mode":"full")");
+    const auto frozen=make(R"(,"kernel_gradient_mode":"frozen")");
+    const Vec3d p(.25,.5,.125);
+    const auto a=full->pointStatistics(p), b=frozen->pointStatistics(p), d=make("")->pointStatistics(p);
+    require(a.gradientMean==d.gradientMean && a.gradientCovariance==d.gradientCovariance,
+            "full kernel gradients are the default");
+    require(b.sigma==a.sigma && b.normalizedMean==a.normalizedMean,"freeze only kernel derivatives");
+    require(a.gradientMean.x()!=0 && (b.gradientMean-Eigen::Vector3d(0,0,2/b.sigma)).norm()<1e-10,
+            "frozen procedural amplitude retains the SDF gradient");
+    // Only the Y component of the full covariance includes the width derivative.
+    require(a.gradientCovariance(1,1)>a.gradientCovariance(0,0) &&
+            (b.gradientCovariance-a.gradientCovariance(0,0)*Eigen::Matrix3d::Identity()).norm()<1e-10,
+            "frozen procedural length retains the single-scale variance");
+    rapidjson::Document doc;
+    require(!full->toJson(doc.GetAllocator()).HasMember("kernel_gradient_mode"),"omit full kernel mode");
+    const auto saved=frozen->toJson(doc.GetAllocator());
+    require(saved.HasMember("kernel_gradient_mode") && std::string(saved["kernel_gradient_mode"].GetString())=="frozen" &&
+            !saved.HasMember("sdf_gradient_mode"),"serialize kernel mode independently of SDF mode");
+    bool rejected=false;
+    try { make(R"(,"kernel_gradient_mode":"invalid")"); }
+    catch (const std::exception &) { rejected=true; }
+    require(rejected,"reject invalid kernel gradient mode");
+}
 void flights()
 {
     auto m = makeMedium(R"({"type":"linear","direction":[0,0,1]})");
@@ -288,6 +321,8 @@ void gridNonstationary(const std::filesystem::path &directory)
     const auto shell = make(R"(,"tracking_octree":true,"tracking_band_mode":"two_sided",
                                "tracking_band_sigma":2.5,"tracking_leaf_size":2)");
     const auto forward = make(R"(,"tracking_octree":true,"sdf_gradient_mode":"forward_difference")");
+    const auto frozen = make(R"(,"tracking_octree":true,"tracking_band_mode":"two_sided",
+                                "sdf_gradient_mode":"forward_difference","kernel_gradient_mode":"frozen")");
     constexpr double z0=3.125, sigma=12./1024., ell=0.125;
     const Vec3d center(2.0,1.5,z0), w(0.0,0.0,-1.0);
     close(full->pointStatistics(center).sigma,sigma,1e-12,"surface amplitude");
@@ -295,6 +330,7 @@ void gridNonstationary(const std::filesystem::path &directory)
     const Vec3d edge(2.0,1.5,0.4995);
     close(full->pointStatistics(edge).gradientMean.z(),0.,1e-9,"analytic slope outside clamp");
     close(forward->pointStatistics(edge).gradientMean.z(),1./sigma,1e-8,"grid statistics use forward SDF slope");
+    close(frozen->pointStatistics(edge).gradientMean.z(),1./sigma,1e-8,"frozen grid honors forward SDF mode");
     close(full->pointStatistics(Vec3d(3,1.5,z0)).sigma,16./512.,1e-12,"threshold uses volume amplitude");
     close(full->extinction(Vec3d(2,1.5,5.5),w),0,0,"zero amplitude in positive exterior is vacuum");
 
@@ -317,6 +353,12 @@ void gridNonstationary(const std::filesystem::path &directory)
     const auto fd=forward->pointStatistics(p);
     require((fd.gradientMean-expectedMean).norm()<1e-8 && (fd.gradientCovariance-expectedCov).norm()<1e-8,
             "forward SDF mode retains amplitude and length gradients");
+    const auto fixed=frozen->pointStatistics(p);
+    require(fixed.sigma==jet.sigma && fixed.normalizedMean==jet.normalizedMean,
+            "frozen grid retains interpolated field values");
+    require((fixed.gradientMean-Eigen::Vector3d(0,0,2/s)).norm()<1e-8 &&
+            (fixed.gradientCovariance-Eigen::Matrix3d::Identity()/(l*l)).norm()<1e-8,
+            "frozen grid omits both parameter derivatives at the split");
     const Eigen::Vector3d wi(0,0,-1), wo(0,0,1);
     const ClassicGlobal::GaussianNdf expectedNdf(expectedCov);
     close(tree->phasePdf(p,wi,wo),expectedNdf.phasePdf(expectedMean,wi,wo),1e-8,"grid VNDF at split");
@@ -327,6 +369,8 @@ void gridNonstationary(const std::filesystem::path &directory)
     require(full->extinction(outside,w)>0 && tree->extinction(outside,w)==0 &&
             plain->extinction(outside,w)==0,"unclipped tail and default exterior pruning");
     require(tree->extinction(inside,w)>0 && shell->extinction(inside,w)==0,"optional interior truncation");
+    require(frozen->extinction(outside,w)==0 && frozen->extinction(inside,w)==0 &&
+            frozen->extinction(center,w)>0,"frozen grid retains two-sided clipping");
     const Vec3d fringe=center-1.375*sigma*w;
     require(tree->extinction(fringe,w)>0 && shell->extinction(fringe,w)==0,"configurable cutoff");
     rapidjson::Document doc;
@@ -466,7 +510,7 @@ void forwardTracking(const std::filesystem::path &directory)
 int main(int argc, char **argv)
 {
     try {
-        coefficients(); flights(); phase(); mirrorMaterial(); diffuseMaterial();
+        coefficients(); kernelGradientMode(); flights(); phase(); mirrorMaterial(); diffuseMaterial();
 #if OPENVDB_AVAILABLE
         openvdb::initialize();
         const auto directory = argc > 1 ? std::filesystem::path(argv[1]) : std::filesystem::current_path();

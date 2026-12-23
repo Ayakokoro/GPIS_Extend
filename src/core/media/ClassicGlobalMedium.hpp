@@ -26,6 +26,7 @@ protected:
     Vec3d _eta, _k;
     bool _forceUnitFresnel;
     bool _sdfForwardDifference = false;
+    bool _freezeKernelGradient = false;
     double _sigma, _lipschitz, _gradientBound, _trackingStep;
     double _configuredLipschitz, _configuredGradientBound;
 

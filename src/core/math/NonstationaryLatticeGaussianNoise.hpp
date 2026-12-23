@@ -10,6 +10,10 @@ namespace Tungsten {
 struct LatticeNoiseParameters {
     double sigma, ell, sigmaSlope, ellSlope;
 
+    LatticeNoiseParameters forGradient(bool frozen) const {
+        return frozen ? LatticeNoiseParameters{sigma,ell,0.,0.} : *this;
+    }
+
     bool valid() const {
         return ell>0 && sigma>=0 && std::isfinite(ell) && std::isfinite(sigma) &&
                std::isfinite(sigmaSlope) && std::isfinite(ellSlope);

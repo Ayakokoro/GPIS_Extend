@@ -85,6 +85,7 @@ void parameters() {
     }
 }
 void statistics() {
+    const auto base = medium(Base);
     for (const auto &cov : {covariance(RampA,RampS),covariance(RampA,""),covariance("",RampS),
                            covariance(RampA,R"({"type":"constant","val":[0.6,1.1,1.7]})")}) {
         auto m = medium(cov); auto k = kernel(cov);
@@ -108,6 +109,18 @@ void statistics() {
         const Eigen::Matrix3d expectedCov = c-b*b.transpose()/v;
         require((s.sigma*s.gradientMean-expectedMean).norm()<2e-6,"conditional gradient mean vs kernel derivatives");
         require((s.sigma*s.sigma*s.gradientCovariance-expectedCov).norm()<3e-6,"conditional covariance vs kernel derivatives");
+
+        // Frozen statistics still use the local scale on each axis, including
+        // the stationary base length and a unit multiplier for omitted fields.
+        const ClassicGlobal::NonstationaryKernel frozen(*k,true);
+        const Eigen::Vector3d g=eigen(m->meanGradient(p));
+        const auto f=frozen.statistics(p,m->meanValue(p),g);
+        const Vec3d scale=k->lengthScaleField() ? (*k->lengthScaleField())(p) : Vec3d(1.);
+        Eigen::Matrix3d localCov=base->pointStatistics(p).gradientCovariance;
+        for (int i=0;i<3;++i) localCov(i,i)/=scale[i]*scale[i];
+        require(f.sigma==s.sigma && f.normalizedMean==s.normalizedMean,"frozen kernel preserves field statistics");
+        require((f.gradientMean-g/s.sigma).norm()<1e-12,"frozen amplitude derivative");
+        require((f.gradientCovariance-localCov).norm()<1e-12,"frozen per-axis length covariance");
         JsonDocument doc(Path("nonstationary-roundtrip.json"),serialize(*m));
         require(doc["gaussian_process"]["covariance"]["multiResolutionGrid"].cast<bool>(),"preserve multiResolutionGrid flag");
         Scene scene;
@@ -138,6 +151,7 @@ void boundsAndFlights() {
         R"({"type":"noise","noise":"front_back","min":0.5,"max":1,"start":-0.8,"end":0.8})");
     auto m=medium(cov); auto k=kernel(cov);
     ClassicGlobal::NonstationaryKernel bound(*k);
+    ClassicGlobal::NonstationaryKernel frozen(*k,true);
     // A leaf can be long across the ramp. The two extreme Z faces, not
     // the radius of the enclosing sphere, determine its amplitude range.
     const Vec3d lo(-4.,-8.,-.2),hi(4.,8.,.1);
@@ -153,6 +167,8 @@ void boundsAndFlights() {
     for (double z : {-1.4,-0.78,-0.3,0.0,0.4,0.79,1.3}) {
         const Vec3d center(0,0,z); const double radius=0.19, mean=m->meanValue(center);
         const double majorant=bound.majorant(center,radius,mean-gradientBound*radius,mean+gradientBound*radius,gradientBound);
+        close(frozen.majorant(center,radius,mean-gradientBound*radius,mean+gradientBound*radius,gradientBound),
+              majorant,0.,"frozen gradients preserve spatial bounds");
         for (int i=0;i<=40;++i) {
             const Vec3d p=center+Vec3d(0,0,-radius+2*radius*i/40);
             for (const Vec3d w : {Vec3d(0.0,0.0,-1.0),Vec3d(0.0,0.0,1.0),Vec3d(1.0,0.0,0.0),Vec3d(1.0,2.0,-3.0)})

@@ -113,9 +113,9 @@ public:
     }
     double absoluteBound() const { return _ray.absoluteBound(); }
     double boundUntil(double,double limit,double &end) const { end=limit; return absoluteBound(); }
-    void condition(double value,std::optional<double> derivative) {
+    void condition(double value,std::optional<double> derivative,bool frozen=false) {
         _cachedEnd.reset();
-        _ray.condition(at(0,1),value,derivative);
+        _ray.condition(at(0,1).forGradient(frozen),value,derivative);
     }
     void transverse(const LatticeNoisePiece &,double t,V &mean,double &sd) const {
         const auto jet=_model.parameters.sample(_origin,_direction,t,1);
